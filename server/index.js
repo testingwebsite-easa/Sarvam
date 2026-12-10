@@ -16,6 +16,7 @@ import {
   createInquiryRecord,
   createRegistrationRecord,
   deleteRegistrationById,
+  getDbInfo,
   getPublicStats,
   getRegistrationByCode,
   getSecurityOverview,
@@ -67,12 +68,20 @@ const distDir = path.join(rootDir, 'dist');
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 const HOST = process.env.HOST || '0.0.0.0';
-const WORKER_ID = process.env.WORKER_ID || 'single';
+const WORKER_ID = process.env.WORKER_ID || (process.env.VERCEL ? 'vercel-serverless' : 'single');
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'http://localhost:5173';
 const LB_PORT = process.env.LB_PORT || 3001;
 
+const vercelOrigins = [
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : '',
+].filter(Boolean);
+
 const allowedOrigins = new Set([
   ...ALLOWED_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean),
+  ...vercelOrigins,
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:4173',
@@ -83,28 +92,45 @@ const allowedOrigins = new Set([
   `http://127.0.0.1:${LB_PORT}`,
 ]);
 
-// Seed initial admin user & configurable site content if empty
-seedAdminIfEmpty(
-  process.env.ADMIN_USERNAME || 'admin',
-  process.env.ADMIN_PASSWORD || 'sarvam2027admin'
-);
-getStoredContent('events', defaultEventsCatalog.events);
-getStoredContent('schedule', defaultScheduleData);
+let bootstrapPromise = null;
+export function ensureServerBootstrapped() {
+  if (!bootstrapPromise) {
+    bootstrapPromise = (async () => {
+      await seedAdminIfEmpty(
+        process.env.ADMIN_USERNAME || 'admin',
+        process.env.ADMIN_PASSWORD || 'sarvam2027admin'
+      );
+      await getStoredContent('events', defaultEventsCatalog.events);
+      await getStoredContent('schedule', defaultScheduleData);
+    })();
+  }
+  return bootstrapPromise;
+}
 
-function getLiveEvents() {
+async function getLiveEvents() {
   return getStoredContent('events', defaultEventsCatalog.events);
 }
 
-function getLiveEventsMap() {
-  return new Map(getLiveEvents().map((ev) => [ev.id, ev]));
+async function getLiveEventsMap() {
+  const events = await getLiveEvents();
+  return new Map(events.map((ev) => [ev.id, ev]));
 }
 
-function getLiveSchedule() {
+async function getLiveSchedule() {
   return getStoredContent('schedule', defaultScheduleData);
 }
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+app.use(async (_req, _res, next) => {
+  try {
+    await ensureServerBootstrapped();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.use((_req, res, next) => {
   res.setHeader('X-Worker-Id', WORKER_ID);
@@ -229,14 +255,17 @@ function generatePassCode(prefix = 'SRV27') {
 
 // ---------- Public Endpoints ----------
 
-app.get('/api/health', (_req, res) => {
-  const dbOk = checkDatabaseReady();
+app.get('/api/health', async (_req, res) => {
+  const dbOk = await checkDatabaseReady();
+  const dbInfo = getDbInfo();
   res.status(dbOk ? 200 : 503).json({
     ok: dbOk,
     festival: defaultEventsCatalog.meta.festivalName,
     workerId: WORKER_ID,
     pid: process.pid,
     uptimeSeconds: Math.round(process.uptime()),
+    dbDriver: dbInfo.driver,
+    persistentDb: dbInfo.persistent,
   });
 });
 
@@ -244,42 +273,42 @@ app.get('/api/health/live', (_req, res) => {
   res.json({ ok: true, workerId: WORKER_ID, pid: process.pid });
 });
 
-app.get('/api/health/ready', (_req, res) => {
-  const dbOk = checkDatabaseReady();
+app.get('/api/health/ready', async (_req, res) => {
+  const dbOk = await checkDatabaseReady();
   if (!dbOk) {
     return res.status(503).json({ ok: false, workerId: WORKER_ID, reason: 'database_unavailable' });
   }
   return res.json({ ok: true, workerId: WORKER_ID, pid: process.pid });
 });
 
-app.get('/api/events', (_req, res) => {
-  res.json({ ok: true, events: getLiveEvents() });
+app.get('/api/events', async (_req, res) => {
+  res.json({ ok: true, events: await getLiveEvents() });
 });
 
-app.get('/api/schedule', (_req, res) => {
-  res.json({ ok: true, schedule: getLiveSchedule() });
+app.get('/api/schedule', async (_req, res) => {
+  res.json({ ok: true, schedule: await getLiveSchedule() });
 });
 
-app.get('/api/registrations/stats', (_req, res) => {
-  res.json({ ok: true, ...getPublicStats() });
+app.get('/api/registrations/stats', async (_req, res) => {
+  res.json({ ok: true, ...(await getPublicStats()) });
 });
 
-app.get('/api/registrations/check', checkLimiter, (req, res) => {
+app.get('/api/registrations/check', checkLimiter, async (req, res) => {
   const eventId = String(req.query.eventId || '').trim();
   const email = String(req.query.email || '').trim();
   const mobile = String(req.query.mobile || '').trim();
 
-  const eventsMap = getLiveEventsMap();
+  const eventsMap = await getLiveEventsMap();
   if (!eventId || !eventsMap.has(eventId)) {
     return res.status(400).json({ ok: false, message: 'Invalid event selected.' });
   }
 
-  const result = checkDuplicateRegistration({ email, mobile, eventId });
+  const result = await checkDuplicateRegistration({ email, mobile, eventId });
   return res.json({ ok: true, ...result });
 });
 
-app.post('/api/registrations', writeLimiter, (req, res) => {
-  const eventsMap = getLiveEventsMap();
+app.post('/api/registrations', writeLimiter, async (req, res) => {
+  const eventsMap = await getLiveEventsMap();
   const registrationSchema = buildRegistrationSchema(eventsMap);
   const parsed = registrationSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -314,7 +343,7 @@ app.post('/api/registrations', writeLimiter, (req, res) => {
   const resolvedPaymentReference = hasPaidRef ? input.paymentReference : null;
 
   try {
-    createRegistrationRecord({
+    await createRegistrationRecord({
       registrationCode,
       studentName: input.studentName,
       collegeName: input.collegeName,
@@ -390,7 +419,7 @@ app.post('/api/registrations', writeLimiter, (req, res) => {
   }
 });
 
-app.post('/api/inquiries', writeLimiter, (req, res) => {
+app.post('/api/inquiries', writeLimiter, async (req, res) => {
   const parsed = inquirySchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -406,7 +435,7 @@ app.post('/api/inquiries', writeLimiter, (req, res) => {
   const createdAt = new Date().toISOString();
 
   try {
-    createInquiryRecord({
+    await createInquiryRecord({
       referenceCode,
       ...input,
       createdAt,
@@ -427,7 +456,7 @@ app.post('/api/inquiries', writeLimiter, (req, res) => {
 
 // ---------- Protected Admin Endpoints ----------
 
-app.post('/api/admin/login', loginLimiter, (req, res) => {
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -437,7 +466,7 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
     });
   }
 
-  const lockout = checkLoginLockout(req.clientIp, parsed.data.username);
+  const lockout = await checkLoginLockout(req.clientIp, parsed.data.username);
   if (lockout.locked) {
     res.setHeader('Retry-After', String(lockout.retryAfterSeconds));
     return res.status(429).json({
@@ -450,10 +479,10 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
     });
   }
 
-  const user = authenticateAdmin(parsed.data.username, parsed.data.password);
+  const user = await authenticateAdmin(parsed.data.username, parsed.data.password);
   if (!user) {
-    const failState = recordLoginFailure(req.clientIp, parsed.data.username);
-    recordSecurityEvent({
+    const failState = await recordLoginFailure(req.clientIp, parsed.data.username);
+    await recordSecurityEvent({
       eventType: failState.locked ? 'BRUTE_FORCE_LOCK' : 'AUTH_FAILED',
       severity: failState.locked ? 'high' : 'low',
       ipAddress: req.clientIp,
@@ -481,7 +510,7 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
     });
   }
 
-  clearLoginFailures(req.clientIp, parsed.data.username);
+  await clearLoginFailures(req.clientIp, parsed.data.username);
   const token = createSessionToken(user);
   const csrfToken = setSessionCookie(res, req, token);
   return res.json({ ok: true, user, csrfToken });
@@ -492,8 +521,8 @@ app.post('/api/admin/logout', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/admin/me', (req, res) => {
-  const user = getOptionalAdmin(req);
+app.get('/api/admin/me', async (req, res) => {
+  const user = await getOptionalAdmin(req);
   if (!user) {
     return res.json({ ok: true, authenticated: false, user: null });
   }
@@ -502,7 +531,7 @@ app.get('/api/admin/me', (req, res) => {
   return res.json({ ok: true, authenticated: true, user, csrfToken });
 });
 
-app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, (req, res) => {
+app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, async (req, res) => {
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -512,7 +541,7 @@ app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, (req, res
     });
   }
 
-  const updatedUser = changeAdminPassword(
+  const updatedUser = await changeAdminPassword(
     req.adminUser.username,
     parsed.data.currentPassword,
     parsed.data.newPassword
@@ -525,10 +554,9 @@ app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, (req, res
     });
   }
 
-  // Re-issue current admin cookie under new tokenVersion; all previous tokens become invalid immediately
   const nextToken = createSessionToken(updatedUser);
   const csrfToken = setSessionCookie(res, req, nextToken);
-  recordSecurityEvent({
+  await recordSecurityEvent({
     eventType: 'PASSWORD_ROTATED',
     severity: 'low',
     ipAddress: req.clientIp,
@@ -545,22 +573,22 @@ app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, (req, res
   });
 });
 
-app.get('/api/admin/registrations', requireAdmin, (req, res) => {
+app.get('/api/admin/registrations', requireAdmin, async (req, res) => {
   const eventId = String(req.query.eventId || 'all').trim();
   const q = String(req.query.q || '').trim();
-  const registrations = listRegistrations({ eventId, q });
+  const registrations = await listRegistrations({ eventId, q });
   res.json({ ok: true, registrations });
 });
 
-app.delete('/api/admin/registrations/:id', requireAdmin, requireAdminCsrf, (req, res) => {
-  const deleted = deleteRegistrationById(req.params.id);
+app.delete('/api/admin/registrations/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
+  const deleted = await deleteRegistrationById(req.params.id);
   if (!deleted) {
     return res.status(404).json({ ok: false, message: 'Registration record not found.' });
   }
   return res.json({ ok: true });
 });
 
-app.get('/api/admin/passes/verify/:code', requireAdmin, (req, res) => {
+app.get('/api/admin/passes/verify/:code', requireAdmin, async (req, res) => {
   const code = String(req.params.code || '').trim().toUpperCase();
   if (!/^SRV27-[A-Z0-9-]{4,24}$/.test(code)) {
     return res.status(400).json({
@@ -569,7 +597,7 @@ app.get('/api/admin/passes/verify/:code', requireAdmin, (req, res) => {
       message: 'Invalid SARVAM 2027 Pass Code format.',
     });
   }
-  const registration = getRegistrationByCode(code);
+  const registration = await getRegistrationByCode(code);
   if (!registration) {
     return res.status(404).json({
       ok: false,
@@ -580,7 +608,7 @@ app.get('/api/admin/passes/verify/:code', requireAdmin, (req, res) => {
   return res.json({ ok: true, valid: true, registration });
 });
 
-app.post('/api/admin/passes/check-in', requireAdmin, requireAdminCsrf, (req, res) => {
+app.post('/api/admin/passes/check-in', requireAdmin, requireAdminCsrf, async (req, res) => {
   const parsed = passCheckInSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -590,7 +618,7 @@ app.post('/api/admin/passes/check-in', requireAdmin, requireAdminCsrf, (req, res
     });
   }
 
-  const result = markRegistrationCheckedIn(
+  const result = await markRegistrationCheckedIn(
     parsed.data.registrationCode,
     req.adminUser.username
   );
@@ -611,15 +639,15 @@ app.post('/api/admin/passes/check-in', requireAdmin, requireAdminCsrf, (req, res
   });
 });
 
-app.get('/api/admin/inquiries', requireAdmin, (_req, res) => {
-  res.json({ ok: true, inquiries: listInquiries() });
+app.get('/api/admin/inquiries', requireAdmin, async (_req, res) => {
+  res.json({ ok: true, inquiries: await listInquiries() });
 });
 
-app.get('/api/admin/security-status', requireAdmin, (_req, res) => {
-  res.json({ ok: true, ...getSecurityOverview(40) });
+app.get('/api/admin/security-status', requireAdmin, async (_req, res) => {
+  res.json({ ok: true, ...(await getSecurityOverview(40)) });
 });
 
-app.post('/api/admin/security/unblock', requireAdmin, requireAdminCsrf, (req, res) => {
+app.post('/api/admin/security/unblock', requireAdmin, requireAdminCsrf, async (req, res) => {
   const parsed = unblockIpSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -628,9 +656,9 @@ app.post('/api/admin/security/unblock', requireAdmin, requireAdminCsrf, (req, re
       fieldErrors: formatZodErrors(parsed.error),
     });
   }
-  const removed = unblockIpAddress(parsed.data.ipAddress);
+  const removed = await unblockIpAddress(parsed.data.ipAddress);
   if (removed) {
-    recordSecurityEvent({
+    await recordSecurityEvent({
       eventType: 'IP_UNBLOCKED',
       severity: 'low',
       ipAddress: req.clientIp,
@@ -643,16 +671,16 @@ app.post('/api/admin/security/unblock', requireAdmin, requireAdminCsrf, (req, re
   return res.json({
     ok: true,
     unblocked: removed,
-    securityStatus: getSecurityOverview(40),
+    securityStatus: await getSecurityOverview(40),
   });
 });
 
-app.post('/api/admin/security/revoke-sessions', requireAdmin, requireAdminCsrf, (req, res) => {
-  const updatedUser = revokeAdminSessions(req.adminUser.username);
+app.post('/api/admin/security/revoke-sessions', requireAdmin, requireAdminCsrf, async (req, res) => {
+  const updatedUser = await revokeAdminSessions(req.adminUser.username);
   const nextToken = createSessionToken(updatedUser);
   const csrfToken = setSessionCookie(res, req, nextToken);
 
-  recordSecurityEvent({
+  await recordSecurityEvent({
     eventType: 'SESSIONS_REVOKED',
     severity: 'medium',
     ipAddress: req.clientIp,
@@ -672,7 +700,11 @@ app.post('/api/admin/security/revoke-sessions', requireAdmin, requireAdminCsrf, 
 app.get('/api/admin/lb-status', requireAdmin, (_req, res) => {
   res.json({
     ok: true,
-    mode: process.env.CLUSTER_MODE === 'true' ? 'node-cluster' : 'single-worker',
+    mode: process.env.VERCEL
+      ? 'vercel-serverless'
+      : process.env.CLUSTER_MODE === 'true'
+      ? 'node-cluster'
+      : 'single-worker',
     algorithm: process.env.CLUSTER_MODE === 'true' ? 'round_robin' : 'direct',
     totalRouted: null,
     workers: [
@@ -688,7 +720,7 @@ app.get('/api/admin/lb-status', requireAdmin, (_req, res) => {
   });
 });
 
-app.post('/api/admin/events', requireAdmin, requireAdminCsrf, (req, res) => {
+app.post('/api/admin/events', requireAdmin, requireAdminCsrf, async (req, res) => {
   const parsed = eventUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -698,7 +730,7 @@ app.post('/api/admin/events', requireAdmin, requireAdminCsrf, (req, res) => {
     });
   }
 
-  const events = getLiveEvents();
+  const events = await getLiveEvents();
   const slug = createUniqueEventSlug(parsed.data.title, events);
 
   const newEvent = {
@@ -710,13 +742,13 @@ app.post('/api/admin/events', requireAdmin, requireAdminCsrf, (req, res) => {
   };
 
   const nextEvents = [...events, newEvent];
-  setStoredContent('events', nextEvents);
+  await setStoredContent('events', nextEvents);
 
   return res.status(201).json({ ok: true, event: newEvent, events: nextEvents });
 });
 
-app.put('/api/admin/events/:id', requireAdmin, requireAdminCsrf, (req, res) => {
-  const events = getLiveEvents();
+app.put('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
+  const events = await getLiveEvents();
   const idx = events.findIndex((ev) => ev.id === req.params.id);
   if (idx === -1) {
     return res.status(404).json({ ok: false, message: 'Event not found.' });
@@ -743,13 +775,13 @@ app.put('/api/admin/events/:id', requireAdmin, requireAdminCsrf, (req, res) => {
 
   const nextEvents = [...events];
   nextEvents[idx] = updatedEvent;
-  setStoredContent('events', nextEvents);
+  await setStoredContent('events', nextEvents);
 
   return res.json({ ok: true, event: updatedEvent, events: nextEvents });
 });
 
-app.delete('/api/admin/events/:id', requireAdmin, requireAdminCsrf, (req, res) => {
-  const events = getLiveEvents();
+app.delete('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
+  const events = await getLiveEvents();
   if (events.length <= 1) {
     return res.status(400).json({
       ok: false,
@@ -762,11 +794,11 @@ app.delete('/api/admin/events/:id', requireAdmin, requireAdminCsrf, (req, res) =
     return res.status(404).json({ ok: false, message: 'Event not found.' });
   }
 
-  setStoredContent('events', nextEvents);
+  await setStoredContent('events', nextEvents);
   return res.json({ ok: true, events: nextEvents });
 });
 
-app.put('/api/admin/schedule', requireAdmin, requireAdminCsrf, (req, res) => {
+app.put('/api/admin/schedule', requireAdmin, requireAdminCsrf, async (req, res) => {
   const parsed = scheduleUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -776,7 +808,7 @@ app.put('/api/admin/schedule', requireAdmin, requireAdminCsrf, (req, res) => {
     });
   }
 
-  const saved = setStoredContent('schedule', parsed.data);
+  const saved = await setStoredContent('schedule', parsed.data);
   return res.json({ ok: true, schedule: saved });
 });
 
@@ -797,7 +829,7 @@ function resolvePublicBaseUrl(req) {
   return host ? `${req.protocol}://${host}` : 'https://sarvam2027.easacollege.com';
 }
 
-app.get('/sitemap.xml', (req, res) => {
+app.get('/sitemap.xml', async (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
   const staticPaths = [
     { path: '/', freq: 'daily', priority: '1.0' },
@@ -810,7 +842,8 @@ app.get('/sitemap.xml', (req, res) => {
     { path: '/gallery', freq: 'weekly', priority: '0.75' },
     { path: '/sponsors', freq: 'weekly', priority: '0.75' },
   ];
-  const eventPaths = getLiveEvents().map((ev) => ({
+  const liveEvents = await getLiveEvents();
+  const eventPaths = liveEvents.map((ev) => ({
     path: `/events/${encodeURIComponent(ev.slug || ev.id)}`,
     freq: 'weekly',
     priority: '0.85',
@@ -829,9 +862,10 @@ app.get('/sitemap.xml', (req, res) => {
   );
 });
 
-app.get('/llms.txt', (req, res) => {
+app.get('/llms.txt', async (req, res) => {
   const baseUrl = resolvePublicBaseUrl(req);
-  const eventsSummary = getLiveEvents()
+  const liveEvents = await getLiveEvents();
+  const eventsSummary = liveEvents
     .map((ev) => `- ${ev.title} (${ev.category}, ${ev.participationType}) — ${baseUrl}/events/${ev.slug}`)
     .join('\n');
 
@@ -850,7 +884,7 @@ app.get('/llms.txt', (req, res) => {
   );
 });
 
-if (fs.existsSync(distDir)) {
+if (!process.env.VERCEL && fs.existsSync(distDir)) {
   app.use(express.static(distDir, { maxAge: '7d', index: false }));
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api')) {
@@ -888,19 +922,26 @@ app.use((err, _req, res, _next) => {
   });
 });
 
-const server = app.listen(PORT, HOST, () => {
-  console.log(`[SARVAM-27 API:${WORKER_ID}] Listening on http://${HOST}:${PORT} (pid ${process.pid})`);
-});
+if (!process.env.VERCEL && !process.env.SARVAM_NO_LISTEN) {
+  await ensureServerBootstrapped();
+  const server = app.listen(PORT, HOST, () => {
+    console.log(
+      `[SARVAM-27 API:${WORKER_ID}] Listening on http://${HOST}:${PORT} (pid ${process.pid})`
+    );
+  });
 
-server.headersTimeout = 10000;
-server.requestTimeout = 20000;
-server.keepAliveTimeout = 15000;
+  server.headersTimeout = 10000;
+  server.requestTimeout = 20000;
+  server.keepAliveTimeout = 15000;
 
-function shutdownGracefully(signal) {
-  console.log(`[SARVAM-27 API:${WORKER_ID}] Received ${signal}, draining connections...`);
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 5000).unref();
+  function shutdownGracefully(signal) {
+    console.log(`[SARVAM-27 API:${WORKER_ID}] Received ${signal}, draining connections...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 5000).unref();
+  }
+
+  process.on('SIGTERM', () => shutdownGracefully('SIGTERM'));
+  process.on('SIGINT', () => shutdownGracefully('SIGINT'));
 }
 
-process.on('SIGTERM', () => shutdownGracefully('SIGTERM'));
-process.on('SIGINT', () => shutdownGracefully('SIGINT'));
+export default app;

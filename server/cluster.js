@@ -13,12 +13,12 @@ const WORKER_COUNT = Math.max(
 );
 
 if (cluster.isPrimary) {
-  seedAdminIfEmpty(
+  await seedAdminIfEmpty(
     process.env.ADMIN_USERNAME || 'admin',
     process.env.ADMIN_PASSWORD || 'sarvam2027admin'
   );
-  getStoredContent('events', defaultEventsCatalog.events);
-  getStoredContent('schedule', defaultScheduleData);
+  await getStoredContent('events', defaultEventsCatalog.events);
+  await getStoredContent('schedule', defaultScheduleData);
 
   console.log(
     `[SARVAM-CLUSTER] Primary PID ${process.pid} spawning ${WORKER_COUNT} workers (round-robin)...`

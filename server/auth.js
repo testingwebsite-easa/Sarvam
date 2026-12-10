@@ -11,6 +11,12 @@ function getSessionSecret() {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
     return process.env.SESSION_SECRET;
   }
+  if (process.env.VERCEL) {
+    const seed = `${process.env.ADMIN_PASSWORD || 'sarvam2027admin'}:${
+      process.env.VERCEL_PROJECT_ID || process.env.VERCEL_URL || 'sarvam27-vercel'
+    }`;
+    return crypto.createHash('sha256').update(seed).digest('hex');
+  }
   const secretPath = path.join(dataDir, '.session-key');
   if (fs.existsSync(secretPath)) {
     return fs.readFileSync(secretPath, 'utf8').trim();
@@ -146,13 +152,13 @@ export function verifyCsrfRequest(req) {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function verifyActiveSession(cookieHeader) {
+export async function verifyActiveSession(cookieHeader) {
   const cookies = parseCookies(cookieHeader);
   const token = cookies[SESSION_COOKIE_NAME];
   const session = verifySessionToken(token);
   if (!session) return null;
 
-  const adminUser = getAdminUser(session.u);
+  const adminUser = await getAdminUser(session.u);
   if (!adminUser) return null;
   if (Number(session.v || 1) !== Number(adminUser.tokenVersion || 1)) {
     return null;
@@ -160,32 +166,36 @@ export function verifyActiveSession(cookieHeader) {
   return adminUser;
 }
 
-export function getOptionalAdmin(req) {
+export async function getOptionalAdmin(req) {
   return verifyActiveSession(req.headers.cookie);
 }
 
-export function requireAdmin(req, res, next) {
-  const cookies = parseCookies(req.headers.cookie);
-  const token = cookies[SESSION_COOKIE_NAME];
-  const session = verifySessionToken(token);
-  if (!session) {
-    return res.status(401).json({
-      ok: false,
-      code: 'UNAUTHORIZED',
-      message: 'Authentication required. Please sign in to the organizer console.',
-    });
-  }
+export async function requireAdmin(req, res, next) {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    const session = verifySessionToken(token);
+    if (!session) {
+      return res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Authentication required. Please sign in to the organizer console.',
+      });
+    }
 
-  const adminUser = getAdminUser(session.u);
-  if (!adminUser || Number(session.v || 1) !== Number(adminUser.tokenVersion || 1)) {
-    clearSessionCookie(res);
-    return res.status(401).json({
-      ok: false,
-      code: 'UNAUTHORIZED',
-      message: 'Session revoked or expired. Please sign in again.',
-    });
-  }
+    const adminUser = await getAdminUser(session.u);
+    if (!adminUser || Number(session.v || 1) !== Number(adminUser.tokenVersion || 1)) {
+      clearSessionCookie(res);
+      return res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        message: 'Session revoked or expired. Please sign in again.',
+      });
+    }
 
-  req.adminUser = adminUser;
-  return next();
+    req.adminUser = adminUser;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
 }

@@ -20,6 +20,7 @@
     "security:check": "node server/security-check.js"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
     "express": "^5.3.0",

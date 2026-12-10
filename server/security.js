@@ -160,8 +160,8 @@ export function inspectStructuredPayload(value, depth = 0, currentKey = '') {
   return null;
 }
 
-function logAndBlock(res, req, status, code, message, threat) {
-  recordSecurityEvent({
+async function logAndBlock(res, req, status, code, message, threat) {
+  await recordSecurityEvent({
     eventType: threat.eventType,
     severity: threat.severity,
     ipAddress: req.clientIp,
@@ -187,245 +187,257 @@ function isTrustedOrigin(originValue, req, allowedOrigins) {
 }
 
 export function createPreBodySecurityMiddleware(allowedOrigins) {
-  return function preBodySecurityMiddleware(req, res, next) {
-    const clientIp = extractClientIp(req);
-    req.clientIp = clientIp;
-
-    // 1. Check active SQLite auto-quarantine IP block
-    const quarantine = isIpQuarantined(clientIp);
-    if (quarantine.blocked) {
-      res.setHeader('Retry-After', String(quarantine.retryAfterSeconds));
-      return res.status(403).json({
-        ok: false,
-        code: 'IP_BLOCKED',
-        retryAfterSeconds: quarantine.retryAfterSeconds,
-        message: 'Access temporarily suspended due to repeated security violations.',
-      });
-    }
-
-    // 2. Method whitelist
-    if (!ALLOWED_METHODS.has(req.method)) {
-      return logAndBlock(
-        res,
-        req,
-        405,
-        'METHOD_NOT_ALLOWED',
-        'HTTP method not permitted.',
-        {
-          eventType: 'UNSUPPORTED_METHOD',
-          severity: 'medium',
-          detail: `Disallowed method ${req.method}`,
-        }
-      );
-    }
-
-    // 3. Enforce max URL length & safe decoding
-    const rawUrl = String(req.originalUrl || req.url || '/');
-    if (rawUrl.length > 2048) {
-      return logAndBlock(
-        res,
-        req,
-        414,
-        'URI_TOO_LONG',
-        'Request URI exceeds maximum permitted length.',
-        {
-          eventType: 'URI_LENGTH_ABUSE',
-          severity: 'high',
-          detail: `URI length ${rawUrl.length} exceeded 2048`,
-        }
-      );
-    }
-
-    let decodedUrl = rawUrl;
+  return async function preBodySecurityMiddleware(req, res, next) {
     try {
-      decodedUrl = decodeURIComponent(rawUrl);
-    } catch {
-      return logAndBlock(
-        res,
-        req,
-        400,
-        'MALFORMED_URI',
-        'Malformed URI encoding.',
-        {
-          eventType: 'MALFORMED_URI',
-          severity: 'medium',
-          detail: 'Invalid percent encoding in request URI',
-        }
-      );
-    }
+      const clientIp = extractClientIp(req);
+      req.clientIp = clientIp;
 
-    // 4. Block path traversal, hidden config files & exploit scanner endpoints
-    const cleanPath = decodedUrl.split('?')[0];
-    for (const rx of PATH_PROBE_PATTERNS) {
-      if (rx.test(decodedUrl) || rx.test(cleanPath)) {
-        return logAndBlock(
+      // 1. Check active SQLite auto-quarantine IP block
+      const quarantine = await isIpQuarantined(clientIp);
+      if (quarantine.blocked) {
+        res.setHeader('Retry-After', String(quarantine.retryAfterSeconds));
+        return res.status(403).json({
+          ok: false,
+          code: 'IP_BLOCKED',
+          retryAfterSeconds: quarantine.retryAfterSeconds,
+          message: 'Access temporarily suspended due to repeated security violations.',
+        });
+      }
+
+      // 2. Method whitelist
+      if (!ALLOWED_METHODS.has(req.method)) {
+        return await logAndBlock(
           res,
           req,
-          403,
-          'SECURITY_POLICY_VIOLATION',
-          'Access denied by security policy.',
+          405,
+          'METHOD_NOT_ALLOWED',
+          'HTTP method not permitted.',
           {
-            eventType: 'PATH_PROBE',
-            severity: 'high',
-            detail: `Blocked suspicious path probe: ${cleanPath.slice(0, 120)}`,
+            eventType: 'UNSUPPORTED_METHOD',
+            severity: 'medium',
+            detail: `Disallowed method ${req.method}`,
           }
         );
       }
-    }
 
-    // 5. Inspect query string for Parameter Pollution, SQLi, or XSS
-    if (req.path.startsWith('/api')) {
-      for (const [paramKey, paramVal] of Object.entries(req.query || {})) {
-        if (Array.isArray(paramVal)) {
-          return logAndBlock(
-            res,
-            req,
-            400,
-            'PARAMETER_POLLUTION',
-            'Duplicate query parameters are not permitted.',
-            {
-              eventType: 'PARAMETER_POLLUTION',
-              severity: 'high',
-              detail: `Duplicate query parameter "${paramKey}" rejected`,
-            }
-          );
-        }
-        const threat =
-          detectStringThreat(paramKey) || detectStringThreat(String(paramVal || ''));
-        if (threat) {
-          return logAndBlock(
+      // 3. Enforce max URL length & safe decoding
+      const rawUrl = String(req.originalUrl || req.url || '/');
+      if (rawUrl.length > 2048) {
+        return await logAndBlock(
+          res,
+          req,
+          414,
+          'URI_TOO_LONG',
+          'Request URI exceeds maximum permitted length.',
+          {
+            eventType: 'URI_LENGTH_ABUSE',
+            severity: 'high',
+            detail: `URI length ${rawUrl.length} exceeded 2048`,
+          }
+        );
+      }
+
+      let decodedUrl = rawUrl;
+      try {
+        decodedUrl = decodeURIComponent(rawUrl);
+      } catch {
+        return await logAndBlock(
+          res,
+          req,
+          400,
+          'MALFORMED_URI',
+          'Malformed URI encoding.',
+          {
+            eventType: 'MALFORMED_URI',
+            severity: 'medium',
+            detail: 'Invalid percent encoding in request URI',
+          }
+        );
+      }
+
+      // 4. Block path traversal, hidden config files & exploit scanner endpoints
+      const cleanPath = decodedUrl.split('?')[0];
+      for (const rx of PATH_PROBE_PATTERNS) {
+        if (rx.test(decodedUrl) || rx.test(cleanPath)) {
+          return await logAndBlock(
             res,
             req,
             403,
             'SECURITY_POLICY_VIOLATION',
-            'Request blocked by security policy.',
-            threat
-          );
-        }
-      }
-    }
-
-    // 6. Strict Origin / Fetch-Metadata / Content-Type CSRF defenses on API mutations
-    if (req.path.startsWith('/api') && MUTATING_METHODS.has(req.method)) {
-      const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-      if (fetchSite === 'cross-site') {
-        return logAndBlock(
-          res,
-          req,
-          403,
-          'CSRF_CROSS_SITE',
-          'Cross-site state-changing requests are blocked.',
-          {
-            eventType: 'CSRF_CROSS_SITE',
-            severity: 'high',
-            detail: 'Blocked request with Sec-Fetch-Site: cross-site',
-          }
-        );
-      }
-
-      const origin = req.headers.origin;
-      if (origin && !isTrustedOrigin(origin, req, allowedOrigins)) {
-        return logAndBlock(
-          res,
-          req,
-          403,
-          'CSRF_ORIGIN_MISMATCH',
-          'Untrusted request origin blocked.',
-          {
-            eventType: 'CSRF_ORIGIN_MISMATCH',
-            severity: 'high',
-            detail: `Rejected untrusted Origin header: ${String(origin).slice(0, 120)}`,
-          }
-        );
-      }
-
-      if (!origin && req.headers.referer) {
-        let refOrigin = '';
-        try {
-          refOrigin = new URL(req.headers.referer).origin;
-        } catch {
-          refOrigin = '';
-        }
-        if (!refOrigin || !isTrustedOrigin(refOrigin, req, allowedOrigins)) {
-          return logAndBlock(
-            res,
-            req,
-            403,
-            'CSRF_REFERER_MISMATCH',
-            'Untrusted referer origin blocked.',
+            'Access denied by security policy.',
             {
-              eventType: 'CSRF_REFERER_MISMATCH',
+              eventType: 'PATH_PROBE',
               severity: 'high',
-              detail: `Rejected untrusted Referer header: ${String(req.headers.referer).slice(0, 120)}`,
+              detail: `Blocked suspicious path probe: ${cleanPath.slice(0, 120)}`,
             }
           );
         }
       }
 
-      if (
-        (req.method === 'POST' || req.method === 'PUT') &&
-        req.path !== '/api/admin/logout' &&
-        req.path !== '/api/admin/security/revoke-sessions' &&
-        !req.is('application/json')
-      ) {
-        return logAndBlock(
-          res,
-          req,
-          415,
-          'UNSUPPORTED_MEDIA_TYPE',
-          'API write endpoints require Content-Type: application/json.',
-          {
-            eventType: 'INVALID_CONTENT_TYPE',
-            severity: 'medium',
-            detail: `Rejected ${req.method} with Content-Type: ${String(
-              req.headers['content-type'] || 'none'
-            ).slice(0, 80)}`,
+      // 5. Inspect query string for Parameter Pollution, SQLi, or XSS
+      if (req.path.startsWith('/api')) {
+        for (const [paramKey, paramVal] of Object.entries(req.query || {})) {
+          if (Array.isArray(paramVal)) {
+            return await logAndBlock(
+              res,
+              req,
+              400,
+              'PARAMETER_POLLUTION',
+              'Duplicate query parameters are not permitted.',
+              {
+                eventType: 'PARAMETER_POLLUTION',
+                severity: 'high',
+                detail: `Duplicate query parameter "${paramKey}" rejected`,
+              }
+            );
           }
-        );
+          const threat =
+            detectStringThreat(paramKey) || detectStringThreat(String(paramVal || ''));
+          if (threat) {
+            return await logAndBlock(
+              res,
+              req,
+              403,
+              'SECURITY_POLICY_VIOLATION',
+              'Request blocked by security policy.',
+              threat
+            );
+          }
+        }
       }
-    }
 
-    return next();
+      // 6. Strict Origin / Fetch-Metadata / Content-Type CSRF defenses on API mutations
+      if (req.path.startsWith('/api') && MUTATING_METHODS.has(req.method)) {
+        const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (fetchSite === 'cross-site') {
+          return await logAndBlock(
+            res,
+            req,
+            403,
+            'CSRF_CROSS_SITE',
+            'Cross-site state-changing requests are blocked.',
+            {
+              eventType: 'CSRF_CROSS_SITE',
+              severity: 'high',
+              detail: 'Blocked request with Sec-Fetch-Site: cross-site',
+            }
+          );
+        }
+
+        const origin = req.headers.origin;
+        if (origin && !isTrustedOrigin(origin, req, allowedOrigins)) {
+          return await logAndBlock(
+            res,
+            req,
+            403,
+            'CSRF_ORIGIN_MISMATCH',
+            'Untrusted request origin blocked.',
+            {
+              eventType: 'CSRF_ORIGIN_MISMATCH',
+              severity: 'high',
+              detail: `Rejected untrusted Origin header: ${String(origin).slice(0, 120)}`,
+            }
+          );
+        }
+
+        if (!origin && req.headers.referer) {
+          let refOrigin = '';
+          try {
+            refOrigin = new URL(req.headers.referer).origin;
+          } catch {
+            refOrigin = '';
+          }
+          if (!refOrigin || !isTrustedOrigin(refOrigin, req, allowedOrigins)) {
+            return await logAndBlock(
+              res,
+              req,
+              403,
+              'CSRF_REFERER_MISMATCH',
+              'Untrusted referer origin blocked.',
+              {
+                eventType: 'CSRF_REFERER_MISMATCH',
+                severity: 'high',
+                detail: `Rejected untrusted Referer header: ${String(req.headers.referer).slice(0, 120)}`,
+              }
+            );
+          }
+        }
+
+        if (
+          (req.method === 'POST' || req.method === 'PUT') &&
+          req.path !== '/api/admin/logout' &&
+          req.path !== '/api/admin/security/revoke-sessions' &&
+          !req.is('application/json')
+        ) {
+          return await logAndBlock(
+            res,
+            req,
+            415,
+            'UNSUPPORTED_MEDIA_TYPE',
+            'API write endpoints require Content-Type: application/json.',
+            {
+              eventType: 'INVALID_CONTENT_TYPE',
+              severity: 'medium',
+              detail: `Rejected ${req.method} with Content-Type: ${String(
+                req.headers['content-type'] || 'none'
+              ).slice(0, 80)}`,
+            }
+          );
+        }
+      }
+
+      return next();
+    } catch (err) {
+      return next(err);
+    }
   };
 }
 
-export function postBodyWafMiddleware(req, res, next) {
-  if (!req.path.startsWith('/api') || req.body === undefined) {
+export async function postBodyWafMiddleware(req, res, next) {
+  try {
+    if (!req.path.startsWith('/api') || req.body === undefined) {
+      return next();
+    }
+
+    const threat = inspectStructuredPayload(req.body);
+    if (threat) {
+      return await logAndBlock(
+        res,
+        req,
+        403,
+        'SECURITY_POLICY_VIOLATION',
+        'Request payload rejected by security inspection.',
+        threat
+      );
+    }
+
     return next();
+  } catch (err) {
+    return next(err);
   }
-
-  const threat = inspectStructuredPayload(req.body);
-  if (threat) {
-    return logAndBlock(
-      res,
-      req,
-      403,
-      'SECURITY_POLICY_VIOLATION',
-      'Request payload rejected by security inspection.',
-      threat
-    );
-  }
-
-  return next();
 }
 
-export function requireAdminCsrf(req, res, next) {
-  if (!MUTATING_METHODS.has(req.method)) {
+export async function requireAdminCsrf(req, res, next) {
+  try {
+    if (!MUTATING_METHODS.has(req.method)) {
+      return next();
+    }
+    if (!verifyCsrfRequest(req)) {
+      return await logAndBlock(
+        res,
+        req,
+        403,
+        'CSRF_INVALID',
+        'Invalid or missing CSRF security token. Refresh the page and retry.',
+        {
+          eventType: 'CSRF_TOKEN_INVALID',
+          severity: 'high',
+          detail: `Missing or mismatched X-CSRF-Token on ${req.method} ${req.path}`,
+        }
+      );
+    }
     return next();
+  } catch (err) {
+    return next(err);
   }
-  if (!verifyCsrfRequest(req)) {
-    return logAndBlock(
-      res,
-      req,
-      403,
-      'CSRF_INVALID',
-      'Invalid or missing CSRF security token. Refresh the page and retry.',
-      {
-        eventType: 'CSRF_TOKEN_INVALID',
-        severity: 'high',
-        detail: `Missing or mismatched X-CSRF-Token on ${req.method} ${req.path}`,
-      }
-    );
-  }
-  return next();
 }

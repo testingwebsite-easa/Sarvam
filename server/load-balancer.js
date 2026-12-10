@@ -34,12 +34,12 @@ const EDGE_PROBE_PATTERNS = [
 ];
 
 // Pre-seed database & session secret cleanly in primary before spawning workers
-seedAdminIfEmpty(
+await seedAdminIfEmpty(
   process.env.ADMIN_USERNAME || 'admin',
   process.env.ADMIN_PASSWORD || 'sarvam2027admin'
 );
-getStoredContent('events', defaultEventsCatalog.events);
-getStoredContent('schedule', defaultScheduleData);
+await getStoredContent('events', defaultEventsCatalog.events);
+await getStoredContent('schedule', defaultScheduleData);
 
 const workers = [];
 let rrCursor = 0;
@@ -303,13 +303,13 @@ const healthInterval = setInterval(() => {
 }, HEALTH_INTERVAL_MS);
 healthInterval.unref();
 
-const lbServer = http.createServer((req, res) => {
+const lbServer = http.createServer(async (req, res) => {
   const clientIp = getEdgeClientIp(req);
   const rawUrl = req.url || '/';
   const urlPath = rawUrl.split('?')[0];
 
   // 1. Block auto-quarantined IPs directly at L7 edge
-  const quarantine = isIpQuarantined(clientIp);
+  const quarantine = await isIpQuarantined(clientIp);
   if (quarantine.blocked) {
     return sendJson(
       res,
@@ -329,7 +329,7 @@ const lbServer = http.createServer((req, res) => {
     return sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Method not allowed.' });
   }
   if (req.headers['transfer-encoding'] && req.headers['content-length']) {
-    recordSecurityEvent({
+    await recordSecurityEvent({
       eventType: 'SMUGGLING_ATTEMPT',
       severity: 'critical',
       ipAddress: clientIp,
@@ -347,7 +347,7 @@ const lbServer = http.createServer((req, res) => {
   }
   for (const rx of EDGE_PROBE_PATTERNS) {
     if (rx.test(rawUrl)) {
-      recordSecurityEvent({
+      await recordSecurityEvent({
         eventType: 'PATH_PROBE',
         severity: 'high',
         ipAddress: clientIp,
@@ -383,7 +383,7 @@ const lbServer = http.createServer((req, res) => {
 
   // Protected telemetry endpoint for /admin Organizer Console
   if (req.method === 'GET' && urlPath === '/api/admin/lb-status') {
-    const adminUser = verifyActiveSession(req.headers.cookie);
+    const adminUser = await verifyActiveSession(req.headers.cookie);
     if (!adminUser) {
       return sendJson(
         res,
