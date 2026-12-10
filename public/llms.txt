@@ -1,0 +1,25 @@
+# SARVAM 2027 — Intercollegiate Cultural Festival (Coimbatore, Tamil Nadu)
+
+> Official intercollegiate cultural, performing arts, film, esports, and technical festival hosted by EASA College of Engineering and Technology (Autonomous) in Navakkarai, Coimbatore, Tamil Nadu, India.
+
+## Quick Facts (Local & Geo Summary)
+- **Festival Name:** SARVAM 2027 — THE STAGE IS YOURS
+- **Host Institution:** EASA College of Engineering and Technology (Autonomous)
+- **Campus Address:** NH-47, Palakkad Main Road, Navakkarai, Coimbatore - 641105, Tamil Nadu, India
+- **Geo Coordinates:** 10.8627° N, 76.8814° E (`IN-TN`)
+- **Eligibility:** Bona fide undergraduate and postgraduate college students across Tamil Nadu, Kerala, and South India with valid institutional photo ID
+- **Registration & Pass:** Online multi-step registration with live duplicate prevention, payment session checkout (UPI / Card / NetBanking / On-Campus Atrium Desk), and instant downloadable QR-coded PDF Festival Pass
+
+## Competition Arenas (13 Categories)
+- **Performing Arts:** Solo Dance, Group Dance, Solo Singing, Battle of Bands
+- **Stage & Theatre:** Fashion Show, Mime, Drama
+- **Visual & Fine Arts:** Photography, Short Film, Drawing, Rangoli
+- **Digital & Technical:** Gaming (LAN & Mobile Esports), Technical Events (Code Sprint, UI/UX Jam, Tech Quiz)
+
+## Official Pages
+- Home: `/`
+- Events Directory: `/events`
+- Festival Schedule: `/schedule`
+- Online Registration & PDF Pass: `/registration`
+- Rules & Eligibility: `/rules`
+- Contact & Navakkarai Campus Map: `/contact`

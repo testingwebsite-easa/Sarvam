@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.SarvamScanner" parent="android:Theme.Material.NoActionBar" />
+</resources>

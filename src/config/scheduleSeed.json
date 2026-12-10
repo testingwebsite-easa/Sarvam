@@ -1,0 +1,113 @@
+{
+  "configNote": "All timings and venues below are configurable slots pending official 2027 calendar release.",
+  "days": [
+    {
+      "id": "day-1",
+      "label": "Day 01",
+      "title": "Inauguration, Fine Arts & Prelims",
+      "dateLabel": "Date TBA · Spring 2027 (Configurable)",
+      "accent": "#7938FF",
+      "items": [
+        {
+          "id": "d1-reg",
+          "timeSlot": "Slot 01 · Morning (TBA)",
+          "title": "Campus Check-In & Contingent Verification",
+          "venue": "Main Atrium & Registration Desk",
+          "category": "Ceremony & Desk",
+          "description": "Badge pickup, institutional ID verification, audio track upload check, and hospitality briefing.",
+          "highlight": false
+        },
+        {
+          "id": "d1-inaug",
+          "timeSlot": "Slot 02 · Forenoon (TBA)",
+          "title": "Inauguration Ceremony & Cultural Lamp Lighting",
+          "venue": "Main Auditorium",
+          "category": "Flagship Ceremony",
+          "description": "Official opening of SARVAM 2027 hosted by EASA College of Engineering and Technology (Autonomous) with keynote curtain-raiser.",
+          "highlight": true
+        },
+        {
+          "id": "d1-arts",
+          "timeSlot": "Slot 03 · Midday (TBA)",
+          "title": "Drawing, Rangoli & Photography Prompt Reveal",
+          "venue": "Fine Arts Studio, Heritage Courtyard & Campus",
+          "category": "Visual & Fine Arts",
+          "description": "Simultaneous live prompt reveal across sketching, heritage floor rangoli grids, and campus lens-craft tracks.",
+          "highlight": false
+        },
+        {
+          "id": "d1-prelims",
+          "timeSlot": "Slot 04 · Afternoon (TBA)",
+          "title": "Solo Singing, Solo Dance Prelims & Mime Showcase",
+          "venue": "Seminar Hall A, Main Auditorium & Blackbox",
+          "category": "Performing Arts",
+          "description": "Opening knockout rounds alongside Short Film juried screenings and Esports LAN group stage brackets.",
+          "highlight": false
+        },
+        {
+          "id": "d1-tech",
+          "timeSlot": "Slot 05 · Late Afternoon (TBA)",
+          "title": "Technical Events Sprint & Gaming Knockouts",
+          "venue": "Autonomous Tech Block & Esports Arena",
+          "category": "Digital & Technical",
+          "description": "UI/UX design sprints, creative coding showdowns, and quarterfinal esports bracket face-offs.",
+          "highlight": false
+        }
+      ]
+    },
+    {
+      "id": "day-2",
+      "label": "Day 02",
+      "title": "Grand Finals, Runway & Valedictory",
+      "dateLabel": "Date TBA · Spring 2027 (Configurable)",
+      "accent": "#FF287B",
+      "items": [
+        {
+          "id": "d2-drama",
+          "timeSlot": "Slot 01 · Morning (TBA)",
+          "title": "Drama Finals & Short Film Jury Screening",
+          "venue": "Main Auditorium & Screening Studio",
+          "category": "Stage & Theatre",
+          "description": "Ensemble one-act theatrical productions and winning short-film director Q&A sessions.",
+          "highlight": false
+        },
+        {
+          "id": "d2-finals",
+          "timeSlot": "Slot 02 · Afternoon (TBA)",
+          "title": "Technical Showcase Finals & Gaming Championship",
+          "venue": "Autonomous Tech Block & Esports Arena",
+          "category": "Digital & Technical",
+          "description": "Final prototype pitches, grand championship esports matches, and solo dance/singing finale rounds.",
+          "highlight": false
+        },
+        {
+          "id": "d2-fashion",
+          "timeSlot": "Slot 03 · Early Evening (TBA)",
+          "title": "Avant-Garde Fashion Show Runway",
+          "venue": "Main Auditorium Runway",
+          "category": "Stage & Theatre",
+          "description": "Conceptual couture teams command the custom-lit runway with synchronized audio-visual stage production.",
+          "highlight": true
+        },
+        {
+          "id": "d2-mainstage",
+          "timeSlot": "Slot 04 · Twilight Mainstage (TBA)",
+          "title": "Group Dance Showdown & Battle of Bands",
+          "venue": "Open Air Amphitheatre",
+          "category": "Flagship Finale",
+          "description": "High-voltage synchronized choreography crews and live amplified bands headlining the outdoor concert arena.",
+          "highlight": true
+        },
+        {
+          "id": "d2-valedictory",
+          "timeSlot": "Slot 05 · Night Finale (TBA)",
+          "title": "Valedictory Ceremony & Overall Trophy Presentation",
+          "venue": "Open Air Amphitheatre",
+          "category": "Flagship Ceremony",
+          "description": "Presentation of championship trophies, certificates, jury honors, and closing celebration night.",
+          "highlight": true
+        }
+      ]
+    }
+  ]
+}
