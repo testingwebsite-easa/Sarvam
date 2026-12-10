@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "description": "SARVAM 2027 — Intercollegiate Cultural Festival at EASA College of Engineering and Technology (Autonomous)",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "concurrently -n API,WEB -c magenta,cyan \"npm run dev:server\" \"npm run dev:client\"",
     "dev:lb": "concurrently -n LB,WEB -c magenta,cyan \"npm run start:lb\" \"npm run dev:client\"",

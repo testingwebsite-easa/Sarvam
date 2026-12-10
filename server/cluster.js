@@ -1,3 +1,4 @@
+import './env.js';
 import cluster from 'node:cluster';
 import os from 'node:os';
 import { getStoredContent, seedAdminIfEmpty } from './db.js';
