@@ -177,7 +177,8 @@ export async function ensureDbReady() {
           fee_amount INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           checked_in_at TEXT,
-          checked_in_by TEXT
+          checked_in_by TEXT,
+          bundle_code TEXT
         );
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_email_event
@@ -260,6 +261,9 @@ export async function ensureDbReady() {
       }
       if (!regColumns.some((col) => col.name === 'checked_in_by')) {
         await execStatements(`ALTER TABLE registrations ADD COLUMN checked_in_by TEXT`);
+      }
+      if (!regColumns.some((col) => col.name === 'bundle_code')) {
+        await execStatements(`ALTER TABLE registrations ADD COLUMN bundle_code TEXT`);
       }
     })();
   }
@@ -415,121 +419,157 @@ export async function setStoredContent(key, valueObj) {
   return valueObj;
 }
 
-export async function checkDuplicateRegistration({ email, mobile, eventId }) {
+export async function checkDuplicateRegistration({ email, mobile, eventId, eventIds }) {
   await ensureDbReady();
   const emailNorm = normalizeEmail(email);
   const mobileNorm = normalizeMobile(mobile);
+  const targetEventIds = Array.isArray(eventIds) && eventIds.length > 0
+    ? eventIds.map((id) => String(id).trim()).filter(Boolean)
+    : eventId
+    ? [String(eventId).trim()]
+    : [];
 
-  if (emailNorm) {
-    const emailHit = await queryOne(
-      `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
-      [emailNorm, eventId]
-    );
-    if (emailHit) {
-      return {
-        duplicate: true,
-        field: 'email',
-        message: 'This email address is already registered for the selected event.',
-      };
+  const conflicts = [];
+
+  for (const evId of targetEventIds) {
+    if (emailNorm) {
+      const emailHit = await queryOne(
+        `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
+        [emailNorm, evId]
+      );
+      if (emailHit) {
+        conflicts.push({
+          eventId: evId,
+          field: 'email',
+          message: 'This email address is already registered for the selected event.',
+        });
+        continue;
+      }
+    }
+
+    if (mobileNorm && mobileNorm.length >= 10) {
+      const mobileHit = await queryOne(
+        `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
+        [mobileNorm, evId]
+      );
+      if (mobileHit) {
+        conflicts.push({
+          eventId: evId,
+          field: 'mobile',
+          message: 'This mobile number is already registered for the selected event.',
+        });
+      }
     }
   }
 
-  if (mobileNorm && mobileNorm.length >= 10) {
-    const mobileHit = await queryOne(
-      `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
-      [mobileNorm, eventId]
-    );
-    if (mobileHit) {
-      return {
-        duplicate: true,
-        field: 'mobile',
-        message: 'This mobile number is already registered for the selected event.',
-      };
-    }
+  if (conflicts.length > 0) {
+    return {
+      duplicate: true,
+      field: conflicts[0].field,
+      eventId: conflicts[0].eventId,
+      conflicts,
+      message: conflicts[0].message,
+    };
   }
 
-  return { duplicate: false };
+  return { duplicate: false, conflicts: [] };
 }
 
-export async function createRegistrationRecord(record) {
+export async function createRegistrationRecords(records) {
   await ensureDbReady();
-  const emailNorm = normalizeEmail(record.email);
-  const mobileNorm = normalizeMobile(record.mobile);
+  if (!Array.isArray(records) || records.length === 0) return;
 
   try {
     await runInTransaction(async (tx) => {
-      const emailDup = await tx.get(
-        `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
-        [emailNorm, record.eventId]
-      );
-      if (emailDup) {
-        const err = new Error('This email address is already registered for the selected event.');
-        err.code = 'DUPLICATE_EMAIL';
-        throw err;
-      }
+      for (const record of records) {
+        const emailNorm = normalizeEmail(record.email);
+        const mobileNorm = normalizeMobile(record.mobile);
 
-      const mobileDup = await tx.get(
-        `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
-        [mobileNorm, record.eventId]
-      );
-      if (mobileDup) {
-        const err = new Error('This mobile number is already registered for the selected event.');
-        err.code = 'DUPLICATE_MOBILE';
-        throw err;
-      }
+        const emailDup = await tx.get(
+          `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
+          [emailNorm, record.eventId]
+        );
+        if (emailDup) {
+          const err = new Error(
+            `This email address is already registered for ${record.eventTitle || record.eventId}.`
+          );
+          err.code = 'DUPLICATE_EMAIL';
+          err.eventId = record.eventId;
+          throw err;
+        }
 
-      await tx.run(
-        `INSERT INTO registrations (
-          registration_code,
-          student_name,
-          college_name,
-          department,
-          year_of_study,
-          email,
-          email_normalized,
-          mobile,
-          mobile_normalized,
-          event_id,
-          event_title,
-          team_name,
-          team_members_json,
-          payment_status,
-          payment_method,
-          payment_reference,
-          fee_amount,
-          created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          record.registrationCode,
-          record.studentName,
-          record.collegeName,
-          record.department,
-          record.yearOfStudy,
-          record.email,
-          emailNorm,
-          record.mobile,
-          mobileNorm,
-          record.eventId,
-          record.eventTitle,
-          record.teamName || null,
-          JSON.stringify(record.teamMembers || []),
-          record.paymentStatus,
-          record.paymentMethod || null,
-          record.paymentReference || null,
-          record.feeAmount || 0,
-          record.createdAt,
-        ]
-      );
+        const mobileDup = await tx.get(
+          `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
+          [mobileNorm, record.eventId]
+        );
+        if (mobileDup) {
+          const err = new Error(
+            `This mobile number is already registered for ${record.eventTitle || record.eventId}.`
+          );
+          err.code = 'DUPLICATE_MOBILE';
+          err.eventId = record.eventId;
+          throw err;
+        }
+
+        await tx.run(
+          `INSERT INTO registrations (
+            registration_code,
+            student_name,
+            college_name,
+            department,
+            year_of_study,
+            email,
+            email_normalized,
+            mobile,
+            mobile_normalized,
+            event_id,
+            event_title,
+            team_name,
+            team_members_json,
+            payment_status,
+            payment_method,
+            payment_reference,
+            fee_amount,
+            created_at,
+            bundle_code
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            record.registrationCode,
+            record.studentName,
+            record.collegeName,
+            record.department,
+            record.yearOfStudy,
+            record.email,
+            emailNorm,
+            record.mobile,
+            mobileNorm,
+            record.eventId,
+            record.eventTitle,
+            record.teamName || null,
+            JSON.stringify(record.teamMembers || []),
+            record.paymentStatus,
+            record.paymentMethod || null,
+            record.paymentReference || null,
+            record.feeAmount || 0,
+            record.createdAt,
+            record.bundleCode || null,
+          ]
+        );
+      }
     });
   } catch (err) {
     const msg = String(err?.message || err?.cause?.message || '');
     if (msg.includes('UNIQUE constraint failed')) {
-      const dupErr = new Error('Duplicate registration detected for this event.');
+      const dupErr = new Error('Duplicate registration detected for one of the selected events.');
       dupErr.code = 'DUPLICATE_CONSTRAINT';
       throw dupErr;
     }
     throw err;
   }
+}
+
+export async function createRegistrationRecord(record) {
+  return createRegistrationRecords([record]);
 }
 
 function mapRegistrationRow(row) {
@@ -559,6 +599,7 @@ function mapRegistrationRow(row) {
     createdAt: row.created_at,
     checkedInAt: row.checked_in_at || null,
     checkedInBy: row.checked_in_by || null,
+    bundleCode: row.bundle_code || null,
   };
 }
 
@@ -602,7 +643,8 @@ export async function listRegistrations({ eventId = '', q = '' } = {}) {
       fee_amount,
       created_at,
       checked_in_at,
-      checked_in_by
+      checked_in_by,
+      bundle_code
     FROM registrations
     ${whereClause}
     ORDER BY id DESC`,
@@ -636,7 +678,8 @@ export async function getRegistrationByCode(registrationCode) {
       fee_amount,
       created_at,
       checked_in_at,
-      checked_in_by
+      checked_in_by,
+      bundle_code
     FROM registrations
     WHERE UPPER(registration_code) = ?
     LIMIT 1`,
@@ -671,7 +714,8 @@ export async function markRegistrationCheckedIn(registrationCode, checkedInBy = 
         fee_amount,
         created_at,
         checked_in_at,
-        checked_in_by
+        checked_in_by,
+        bundle_code
       FROM registrations
       WHERE UPPER(registration_code) = ?
       LIMIT 1`,
@@ -713,7 +757,8 @@ export async function markRegistrationCheckedIn(registrationCode, checkedInBy = 
         fee_amount,
         created_at,
         checked_in_at,
-        checked_in_by
+        checked_in_by,
+        bundle_code
       FROM registrations
       WHERE UPPER(registration_code) = ?
       LIMIT 1`,

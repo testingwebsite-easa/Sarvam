@@ -21,11 +21,13 @@ import {
   QrCode,
   Building2,
   Landmark,
+  X,
 } from 'lucide-react';
 import { useFestivalData } from '../context/FestivalDataContext';
 import { festivalConfig } from '../config/festivalConfig';
 import { checkRegistrationDuplicate, submitRegistration } from '../utils/api';
 import {
+  downloadAllFestivalPassesPdf,
   downloadFestivalPassPdf,
   generatePassQrDataUrl,
   generateUpiQrDataUrl,
@@ -39,10 +41,10 @@ const YEARS = ['I Year', 'II Year', 'III Year', 'IV Year', 'V Year', 'PG / Maste
 
 const STEPS = [
   { id: 1, title: 'Participant', icon: UserCheck },
-  { id: 2, title: 'Event & Squad', icon: Sparkles },
+  { id: 2, title: 'Events & Squads', icon: Sparkles },
   { id: 3, title: 'Verify Details', icon: ShieldCheck },
   { id: 4, title: 'Payment Session', icon: CreditCard },
-  { id: 5, title: 'Festival Pass', icon: Ticket },
+  { id: 5, title: 'Event Passes', icon: Ticket },
 ];
 
 const PAYMENT_MODES = [
@@ -84,6 +86,21 @@ function formatCountdown(seconds) {
   return `${mins}:${secs}`;
 }
 
+function buildInitialTeamEntry(ev, existing) {
+  if (!ev?.isTeam) return { teamName: '', teamMembers: [] };
+  const minExtra = Math.max(0, ev.minTeamSize - 1);
+  const maxExtra = Math.max(0, ev.maxTeamSize - 1);
+  const existingMembers = Array.isArray(existing?.teamMembers) ? existing.teamMembers : [];
+  const sliced = existingMembers.slice(0, maxExtra);
+  while (sliced.length < minExtra) {
+    sliced.push({ name: '', department: '' });
+  }
+  return {
+    teamName: existing?.teamName || '',
+    teamMembers: sliced,
+  };
+}
+
 export default function RegistrationPage() {
   const prefersReduced = useReducedMotion();
   const { events: eventsList, eventsById } = useFestivalData();
@@ -96,7 +113,6 @@ export default function RegistrationPage() {
   const [step, setStep] = useState(1);
   const [form, setForm] = useState(() => {
     const ev = eventsById.get(initialEventId) || eventsList[0];
-    const minExtra = ev.isTeam ? Math.max(0, ev.minTeamSize - 1) : 0;
     return {
       studentName: '',
       collegeName: '',
@@ -104,9 +120,8 @@ export default function RegistrationPage() {
       yearOfStudy: 'II Year',
       email: '',
       mobile: '',
-      eventId: ev.id,
-      teamName: '',
-      teamMembers: Array.from({ length: minExtra }, () => ({ name: '', department: '' })),
+      eventIds: [ev.id],
+      teamByEvent: ev.isTeam ? { [ev.id]: buildInitialTeamEntry(ev) } : {},
       paymentMethod: ev.paymentRequired ? 'UPI' : 'Desk Verification',
       paymentReference: '',
       acceptedGuidelines: false,
@@ -114,11 +129,17 @@ export default function RegistrationPage() {
   });
 
   const [errors, setErrors] = useState({});
+  const [teamErrors, setTeamErrors] = useState({});
   const [duplicateAlert, setDuplicateAlert] = useState(null);
   const [checkingDup, setCheckingDup] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
-  const [confirmedPass, setConfirmedPass] = useState(null);
+
+  // Confirmed multi-event passes (separate pass & QR per event)
+  const [confirmedPasses, setConfirmedPasses] = useState([]);
+  const [confirmedBundleCode, setConfirmedBundleCode] = useState(null);
+  const [passQrMap, setPassQrMap] = useState({});
+  const [downloadingKey, setDownloadingKey] = useState('');
 
   // Payment session state
   const [paymentSessionId, setPaymentSessionId] = useState(() => createPaymentSessionId());
@@ -130,39 +151,58 @@ export default function RegistrationPage() {
   const [selectedBank, setSelectedBank] = useState('SBI / Nationalized Bank');
   const [gatewayAuthorized, setGatewayAuthorized] = useState(false);
 
-  // Final pass preview & PDF generation state
-  const [passQrDataUrl, setPassQrDataUrl] = useState('');
-  const [downloadingPdf, setDownloadingPdf] = useState(false);
-
-  const selectedEvent = useMemo(
-    () => eventsById.get(form.eventId) || eventsList[0],
-    [eventsById, eventsList, form.eventId]
+  const selectedEvents = useMemo(
+    () => form.eventIds.map((id) => eventsById.get(id)).filter(Boolean),
+    [form.eventIds, eventsById]
   );
+
+  // One-time fee calculation across all selected events
+  const oneTimeFeeAmount = useMemo(
+    () => Math.max(0, ...selectedEvents.map((ev) => Number(ev.feeAmount || 0))),
+    [selectedEvents]
+  );
+
+  const isPaidFeeActive = useMemo(
+    () => selectedEvents.some((ev) => ev.paymentRequired && Number(ev.feeAmount) > 0),
+    [selectedEvents]
+  );
+
+  const feeDisplayLabel = useMemo(() => {
+    if (oneTimeFeeAmount > 0) return `₹${oneTimeFeeAmount}`;
+    return (
+      selectedEvents.find((ev) => ev.feeDisplay && ev.feeDisplay !== 'To Be Announced')
+        ?.feeDisplay || 'To Be Announced'
+    );
+  }, [oneTimeFeeAmount, selectedEvents]);
 
   // Sync URL query param if user arrives from Event Details CTA
   useEffect(() => {
     if (queryEvent && eventsById.has(queryEvent)) {
       const targetEv = eventsById.get(queryEvent);
       setForm((prev) => {
-        const needed = targetEv.isTeam ? Math.max(0, targetEv.minTeamSize - 1) : 0;
-        const seeded = Array.from({ length: needed }, (_, idx) =>
-          prev.teamMembers[idx] ? prev.teamMembers[idx] : { name: '', department: '' }
-        );
+        const nextIds = prev.eventIds.includes(queryEvent)
+          ? prev.eventIds
+          : [...prev.eventIds, queryEvent];
         return {
           ...prev,
-          eventId: queryEvent,
-          teamMembers: seeded,
-          paymentMethod: targetEv.paymentRequired ? 'UPI' : 'Desk Verification',
+          eventIds: nextIds,
+          teamByEvent: {
+            ...prev.teamByEvent,
+            ...(targetEv.isTeam
+              ? { [queryEvent]: buildInitialTeamEntry(targetEv, prev.teamByEvent[queryEvent]) }
+              : {}),
+          },
+          paymentMethod: targetEv.paymentRequired ? 'UPI' : prev.paymentMethod,
         };
       });
     }
   }, [queryEvent, eventsById]);
 
-  // Live backend duplicate prevention pre-check
+  // Live backend duplicate prevention pre-check across all selected events
   useEffect(() => {
     const emailClean = form.email.trim();
     const digits = form.mobile.replace(/\D/g, '');
-    if (!form.eventId || (!emailClean.includes('@') && digits.length < 10)) {
+    if (form.eventIds.length === 0 || (!emailClean.includes('@') && digits.length < 10)) {
       setDuplicateAlert(null);
       return;
     }
@@ -171,7 +211,7 @@ export default function RegistrationPage() {
       setCheckingDup(true);
       try {
         const res = await checkRegistrationDuplicate({
-          eventId: form.eventId,
+          eventIds: form.eventIds,
           email: emailClean.includes('@') ? emailClean : '',
           mobile: digits.length >= 10 ? form.mobile : '',
         });
@@ -184,7 +224,7 @@ export default function RegistrationPage() {
     }, 450);
 
     return () => clearTimeout(timer);
-  }, [step, form.eventId, form.email, form.mobile]);
+  }, [step, form.eventIds, form.email, form.mobile]);
 
   // Payment session countdown timer while on Step 4
   useEffect(() => {
@@ -195,15 +235,15 @@ export default function RegistrationPage() {
     return () => clearInterval(interval);
   }, [step]);
 
-  // Generate UPI QR code when entering Payment Session or changing event
+  // Generate UPI QR code when entering Payment Session
   useEffect(() => {
     if (step !== 4) return;
     let active = true;
     generateUpiQrDataUrl({
       upiId: festivalConfig.payment.upiId,
       payeeName: festivalConfig.payment.payeeName,
-      amount: selectedEvent.feeAmount,
-      note: `${selectedEvent.title} (${paymentSessionId})`,
+      amount: oneTimeFeeAmount,
+      note: `SARVAM27 ${selectedEvents.length} Event(s) (${paymentSessionId})`,
     })
       .then((url) => {
         if (active) setUpiQrDataUrl(url);
@@ -214,26 +254,31 @@ export default function RegistrationPage() {
     return () => {
       active = false;
     };
-  }, [step, selectedEvent, paymentSessionId]);
+  }, [step, oneTimeFeeAmount, selectedEvents.length, paymentSessionId]);
 
-  // Generate Pass QR preview when confirmedPass arrives
+  // Generate a SEPARATE scannable QR code for each confirmed event pass
   useEffect(() => {
-    if (!confirmedPass) {
-      setPassQrDataUrl('');
+    if (!confirmedPasses.length) {
+      setPassQrMap({});
       return;
     }
     let active = true;
-    generatePassQrDataUrl(confirmedPass, 220)
-      .then((url) => {
-        if (active) setPassQrDataUrl(url);
+    Promise.all(
+      confirmedPasses.map(async (pass) => {
+        const url = await generatePassQrDataUrl(pass, 240);
+        return [pass.registrationCode, url];
+      })
+    )
+      .then((entries) => {
+        if (active) setPassQrMap(Object.fromEntries(entries));
       })
       .catch(() => {
-        if (active) setPassQrDataUrl('');
+        if (active) setPassQrMap({});
       });
     return () => {
       active = false;
     };
-  }, [confirmedPass]);
+  }, [confirmedPasses]);
 
   const startFreshPaymentSession = () => {
     setPaymentSessionId(createPaymentSessionId());
@@ -248,50 +293,112 @@ export default function RegistrationPage() {
     setSubmitError('');
   };
 
-  const handleSelectEvent = (eventId) => {
+  const toggleSelectEvent = (eventId) => {
     const ev = eventsById.get(eventId);
     if (!ev) return;
-    const minExtra = ev.isTeam ? Math.max(0, ev.minTeamSize - 1) : 0;
-    const maxExtra = ev.isTeam ? Math.max(0, ev.maxTeamSize - 1) : 0;
 
     setForm((prev) => {
-      const sliced = prev.teamMembers.slice(0, maxExtra);
-      while (sliced.length < minExtra) {
-        sliced.push({ name: '', department: '' });
+      const exists = prev.eventIds.includes(eventId);
+      const nextIds = exists
+        ? prev.eventIds.filter((id) => id !== eventId)
+        : [...prev.eventIds, eventId];
+
+      const nextTeamByEvent = { ...prev.teamByEvent };
+      if (!exists && ev.isTeam && !nextTeamByEvent[eventId]) {
+        nextTeamByEvent[eventId] = buildInitialTeamEntry(ev);
       }
+
+      const nextPaid = nextIds.some((id) => {
+        const item = eventsById.get(id);
+        return item?.paymentRequired && Number(item?.feeAmount) > 0;
+      });
+
       return {
         ...prev,
-        eventId,
-        teamMembers: ev.isTeam ? sliced : [],
-        paymentMethod: ev.paymentRequired ? 'UPI' : 'Desk Verification',
-        paymentReference: '',
+        eventIds: nextIds,
+        teamByEvent: nextTeamByEvent,
+        paymentMethod: nextPaid ? 'UPI' : prev.paymentMethod,
       };
     });
-    setGatewayAuthorized(false);
-    setErrors((prev) => ({ ...prev, eventId: '', teamName: '', teamMembers: '' }));
+
+    setErrors((prev) => ({ ...prev, eventId: '' }));
+    setTeamErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[eventId];
+      return copy;
+    });
     setSubmitError('');
   };
 
-  const addTeamMember = () => {
-    const maxExtra = Math.max(0, selectedEvent.maxTeamSize - 1);
-    if (form.teamMembers.length >= maxExtra) return;
-    updateField('teamMembers', [...form.teamMembers, { name: '', department: '' }]);
+  const updateEventTeamName = (eventId, value) => {
+    setForm((prev) => ({
+      ...prev,
+      teamByEvent: {
+        ...prev.teamByEvent,
+        [eventId]: {
+          ...(prev.teamByEvent[eventId] || { teamMembers: [] }),
+          teamName: value,
+        },
+      },
+    }));
+    setTeamErrors((prev) => ({
+      ...prev,
+      [eventId]: { ...(prev[eventId] || {}), teamName: '' },
+    }));
   };
 
-  const updateTeamMember = (idx, key, val) => {
-    updateField(
-      'teamMembers',
-      form.teamMembers.map((member, i) => (i === idx ? { ...member, [key]: val } : member))
-    );
+  const addTeamMemberForEvent = (ev) => {
+    const maxExtra = Math.max(0, ev.maxTeamSize - 1);
+    const current = form.teamByEvent[ev.id] || buildInitialTeamEntry(ev);
+    if (current.teamMembers.length >= maxExtra) return;
+    setForm((prev) => ({
+      ...prev,
+      teamByEvent: {
+        ...prev.teamByEvent,
+        [ev.id]: {
+          ...current,
+          teamMembers: [...current.teamMembers, { name: '', department: '' }],
+        },
+      },
+    }));
   };
 
-  const removeTeamMember = (idx) => {
-    const minExtra = Math.max(0, selectedEvent.minTeamSize - 1);
-    if (form.teamMembers.length <= minExtra) return;
-    updateField(
-      'teamMembers',
-      form.teamMembers.filter((_, i) => i !== idx)
-    );
+  const updateTeamMemberForEvent = (eventId, idx, key, val) => {
+    setForm((prev) => {
+      const current = prev.teamByEvent[eventId] || { teamName: '', teamMembers: [] };
+      return {
+        ...prev,
+        teamByEvent: {
+          ...prev.teamByEvent,
+          [eventId]: {
+            ...current,
+            teamMembers: current.teamMembers.map((member, i) =>
+              i === idx ? { ...member, [key]: val } : member
+            ),
+          },
+        },
+      };
+    });
+    setTeamErrors((prev) => ({
+      ...prev,
+      [eventId]: { ...(prev[eventId] || {}), teamMembers: '' },
+    }));
+  };
+
+  const removeTeamMemberForEvent = (ev, idx) => {
+    const minExtra = Math.max(0, ev.minTeamSize - 1);
+    const current = form.teamByEvent[ev.id] || buildInitialTeamEntry(ev);
+    if (current.teamMembers.length <= minExtra) return;
+    setForm((prev) => ({
+      ...prev,
+      teamByEvent: {
+        ...prev.teamByEvent,
+        [ev.id]: {
+          ...current,
+          teamMembers: current.teamMembers.filter((_, i) => i !== idx),
+        },
+      },
+    }));
   };
 
   const validateStep1 = () => {
@@ -318,22 +425,32 @@ export default function RegistrationPage() {
 
   const validateStep2 = () => {
     const nextErrors = {};
-    if (!selectedEvent) {
-      nextErrors.eventId = 'Choose an event to proceed.';
-    } else if (selectedEvent.isTeam) {
-      const filledMembers = form.teamMembers.filter((m) => m.name.trim().length >= 2);
-      const totalParticipants = 1 + filledMembers.length;
+    const nextTeamErrors = {};
 
-      if (selectedEvent.minTeamSize > 1 && form.teamName.trim().length < 2) {
-        nextErrors.teamName = `Enter a team name for ${selectedEvent.title}.`;
-      }
-      if (totalParticipants < selectedEvent.minTeamSize) {
-        nextErrors.teamMembers = `${selectedEvent.title} requires at least ${selectedEvent.minTeamSize} participants (you + ${
-          selectedEvent.minTeamSize - 1
-        } team member${selectedEvent.minTeamSize - 1 === 1 ? '' : 's'}).`;
-      }
-      if (totalParticipants > selectedEvent.maxTeamSize) {
-        nextErrors.teamMembers = `Maximum allowed squad size is ${selectedEvent.maxTeamSize}.`;
+    if (selectedEvents.length === 0) {
+      nextErrors.eventId = 'Select at least one event to continue.';
+    } else {
+      for (const ev of selectedEvents) {
+        if (!ev.isTeam) continue;
+        const entry = form.teamByEvent[ev.id] || { teamName: '', teamMembers: [] };
+        const filledMembers = (entry.teamMembers || []).filter((m) => m.name.trim().length >= 2);
+        const totalParticipants = 1 + filledMembers.length;
+        const evErr = {};
+
+        if (ev.minTeamSize > 1 && (entry.teamName || '').trim().length < 2) {
+          evErr.teamName = `Enter a team name for ${ev.title}.`;
+        }
+        if (totalParticipants < ev.minTeamSize) {
+          evErr.teamMembers = `${ev.title} requires at least ${ev.minTeamSize} participants (you + ${
+            ev.minTeamSize - 1
+          } team member${ev.minTeamSize - 1 === 1 ? '' : 's'}).`;
+        } else if (totalParticipants > ev.maxTeamSize) {
+          evErr.teamMembers = `Maximum allowed squad size for ${ev.title} is ${ev.maxTeamSize}.`;
+        }
+
+        if (Object.keys(evErr).length > 0) {
+          nextTeamErrors[ev.id] = evErr;
+        }
       }
     }
 
@@ -342,7 +459,8 @@ export default function RegistrationPage() {
     }
 
     setErrors(nextErrors);
-    return Object.keys(nextErrors).length === 0;
+    setTeamErrors(nextTeamErrors);
+    return Object.keys(nextErrors).length === 0 && Object.keys(nextTeamErrors).length === 0;
   };
 
   const validateStep3 = () => {
@@ -398,10 +516,9 @@ export default function RegistrationPage() {
       return;
     }
 
-    const paidFeeRequired = selectedEvent.paymentRequired && Number(selectedEvent.feeAmount) > 0;
     const electronicModeSelected = ['UPI', 'Card', 'NetBanking'].includes(form.paymentMethod);
 
-    if ((paidFeeRequired || electronicModeSelected) && form.paymentReference.trim().length < 6) {
+    if ((isPaidFeeActive || electronicModeSelected) && form.paymentReference.trim().length < 6) {
       nextErrors.paymentReference =
         form.paymentMethod === 'UPI'
           ? 'Enter your UPI / UTR transaction reference ID (min 6 characters).'
@@ -424,11 +541,37 @@ export default function RegistrationPage() {
     setSubmitError('');
 
     try {
-      const res = await submitRegistration({
-        ...form,
-        teamMembers: form.teamMembers.filter((m) => m.name.trim().length > 0),
-      });
-      setConfirmedPass(res.registration);
+      const payload = {
+        studentName: form.studentName,
+        collegeName: form.collegeName,
+        department: form.department,
+        yearOfStudy: form.yearOfStudy,
+        email: form.email,
+        mobile: form.mobile,
+        events: selectedEvents.map((ev) => {
+          const team = form.teamByEvent[ev.id] || { teamName: '', teamMembers: [] };
+          return {
+            eventId: ev.id,
+            teamName: ev.isTeam ? team.teamName : '',
+            teamMembers: ev.isTeam
+              ? (team.teamMembers || []).filter((m) => m.name.trim().length > 0)
+              : [],
+          };
+        }),
+        paymentMethod: form.paymentMethod,
+        paymentReference: form.paymentReference,
+        acceptedGuidelines: form.acceptedGuidelines,
+      };
+
+      const res = await submitRegistration(payload);
+      const passes =
+        Array.isArray(res.registrations) && res.registrations.length > 0
+          ? res.registrations
+          : res.registration
+          ? [res.registration]
+          : [];
+      setConfirmedPasses(passes);
+      setConfirmedBundleCode(res.bundleCode || null);
       setStep(5);
     } catch (err) {
       if (err.fieldErrors) {
@@ -443,6 +586,7 @@ export default function RegistrationPage() {
           setStep(1);
         } else if (
           err.fieldErrors.eventId ||
+          err.fieldErrors.events ||
           err.fieldErrors.teamName ||
           err.fieldErrors.teamMembers
         ) {
@@ -460,47 +604,57 @@ export default function RegistrationPage() {
     }
   };
 
-  const handleDownloadPdfPass = async () => {
-    if (!confirmedPass || downloadingPdf) return;
-    setDownloadingPdf(true);
+  const handleDownloadSinglePdf = async (pass) => {
+    if (!pass || downloadingKey) return;
+    setDownloadingKey(pass.registrationCode);
     try {
-      await downloadFestivalPassPdf(confirmedPass);
+      await downloadFestivalPassPdf(pass);
     } catch (err) {
       setSubmitError(err?.message || 'Unable to generate PDF pass. Please try again.');
     } finally {
-      setDownloadingPdf(false);
+      setDownloadingKey('');
     }
   };
 
-  const registerAnotherEvent = () => {
-    setConfirmedPass(null);
-    setPassQrDataUrl('');
+  const handleDownloadAllPdf = async () => {
+    if (!confirmedPasses.length || downloadingKey) return;
+    setDownloadingKey('ALL');
+    try {
+      await downloadAllFestivalPassesPdf(confirmedPasses, confirmedBundleCode);
+    } catch (err) {
+      setSubmitError(err?.message || 'Unable to generate combined PDF passes. Please try again.');
+    } finally {
+      setDownloadingKey('');
+    }
+  };
+
+  const registerMoreEvents = () => {
+    setConfirmedPasses([]);
+    setConfirmedBundleCode(null);
+    setPassQrMap({});
     setSubmitError('');
     setErrors({});
+    setTeamErrors({});
     setGatewayAuthorized(false);
-    const minExtra = selectedEvent.isTeam ? Math.max(0, selectedEvent.minTeamSize - 1) : 0;
     setForm((prev) => ({
       ...prev,
-      teamName: '',
-      teamMembers: Array.from({ length: minExtra }, () => ({ name: '', department: '' })),
-      paymentMethod: selectedEvent.paymentRequired ? 'UPI' : 'Desk Verification',
+      eventIds: [],
+      teamByEvent: {},
+      paymentMethod: 'Desk Verification',
       paymentReference: '',
       acceptedGuidelines: false,
     }));
     setStep(2);
   };
 
-  const feeAmountValue = Number(selectedEvent.feeAmount || 0);
-  const isPaidFeeActive = selectedEvent.paymentRequired && feeAmountValue > 0;
-
   return (
     <PageTransition>
       <RouteMeta
         title="Online Registration & PDF Stage Pass"
-        description="Register online for SARVAM 2027 at EASA College of Engineering and Technology (Autonomous), Coimbatore. Supports individual & team squads, payment session checkout, and instant QR-coded PDF festival pass."
+        description="Register for one or multiple SARVAM 2027 events at EASA College of Engineering and Technology (Autonomous), Coimbatore with a single one-time fee and separate QR check-in passes."
         keywords={[
           'SARVAM 2027 registration',
-          'Coimbatore college fest registration 2027',
+          'Coimbatore college fest multi-event pass',
           'EASA College event pass download',
         ]}
       />
@@ -510,10 +664,10 @@ export default function RegistrationPage() {
           <div className="mb-10 flex flex-col gap-4 border-b border-[#FFF4E4]/15 pb-8 sm:flex-row sm:items-end sm:justify-between">
             <div>
               <span className="font-mono-tech text-xs font-semibold tracking-[0.22em] text-[#D7FF3F] uppercase">
-                Entry Portal · Payment Session & PDF Pass
+                Multi-Event Pass Portal · Pay Once · Separate QR Per Event
               </span>
               <SplitText
-                text="Claim Your Stage Pass."
+                text="Claim Your Stage Passes."
                 as="h1"
                 className="font-display mt-3 text-4xl leading-[1.02] font-extrabold tracking-tight text-[#FFF4E4] sm:text-6xl"
               />
@@ -731,14 +885,19 @@ export default function RegistrationPage() {
                   transition={{ duration: 0.25 }}
                   className="space-y-6"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
-                        Step 02 · Choose Event & Squad
+                        Step 02 · Select Multiple Events &amp; Squads
                       </h2>
                       <p className="mt-1 text-sm text-[#B6AEBD]">
-                        Select one event category per pass. Duplicate entries for the same event are
-                        blocked automatically.
+                        Tap to select one or multiple events. You pay{' '}
+                        <span className="font-semibold text-[#D7FF3F]">one single fee</span> for all
+                        events and receive a{' '}
+                        <span className="font-semibold text-[#FFF4E4]">
+                          separate check-in QR pass
+                        </span>{' '}
+                        for each event.
                       </p>
                     </div>
                     {checkingDup && (
@@ -748,14 +907,42 @@ export default function RegistrationPage() {
                     )}
                   </div>
 
+                  {/* Selected Events Summary Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border border-[#D7FF3F]/30 bg-[#09090F] p-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase">
+                        Selected ({selectedEvents.length}):
+                      </span>
+                      {selectedEvents.length === 0 ? (
+                        <span className="text-xs text-[#B6AEBD]">No events selected yet</span>
+                      ) : (
+                        selectedEvents.map((ev) => (
+                          <button
+                            key={ev.id}
+                            type="button"
+                            onClick={() => toggleSelectEvent(ev.id)}
+                            className="inline-flex items-center gap-1.5 border border-[#D7FF3F]/50 bg-[#D7FF3F]/15 px-2.5 py-1 text-xs font-semibold text-[#FFF4E4] hover:border-[#FF287B]"
+                          >
+                            <span>{ev.title}</span>
+                            <X className="h-3 w-3 text-[#D7FF3F]" />
+                          </button>
+                        ))
+                      )}
+                    </div>
+                    <span className="font-mono-tech text-xs text-[#B6AEBD]">
+                      One-Time Fee: <strong className="text-[#D7FF3F]">{feeDisplayLabel}</strong>
+                    </span>
+                  </div>
+
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {eventsList.map((ev) => {
-                      const active = form.eventId === ev.id;
+                      const active = form.eventIds.includes(ev.id);
                       return (
                         <button
                           key={ev.id}
                           type="button"
-                          onClick={() => handleSelectEvent(ev.id)}
+                          onClick={() => toggleSelectEvent(ev.id)}
+                          aria-pressed={active}
                           className={`flex flex-col items-start border p-4 text-left transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D7FF3F] ${
                             active
                               ? 'border-[#D7FF3F] bg-[#D7FF3F]/12'
@@ -766,103 +953,136 @@ export default function RegistrationPage() {
                             <span className="font-display text-base font-bold text-[#FFF4E4]">
                               {ev.title}
                             </span>
-                            <span className="font-mono-tech text-[10px] text-[#D7FF3F]">
-                              {ev.feeDisplay}
+                            <span
+                              className={`flex h-5 w-5 shrink-0 items-center justify-center border ${
+                                active
+                                  ? 'border-[#D7FF3F] bg-[#D7FF3F] text-[#09090F]'
+                                  : 'border-[#FFF4E4]/30 text-transparent'
+                              }`}
+                            >
+                              <Check className="h-3.5 w-3.5" />
                             </span>
                           </div>
-                          <span className="mt-1 text-xs text-[#B6AEBD]">{ev.participationType}</span>
+                          <div className="mt-1.5 flex w-full items-center justify-between gap-2">
+                            <span className="text-xs text-[#B6AEBD]">{ev.participationType}</span>
+                            <span className="font-mono-tech text-[10px] text-[#D7FF3F]">
+                              {ev.scheduleDay}
+                            </span>
+                          </div>
                         </button>
                       );
                     })}
                   </div>
                   {errors.eventId && <p className="text-xs text-[#FF287B]">{errors.eventId}</p>}
 
-                  {selectedEvent.isTeam && (
-                    <div className="space-y-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5 sm:p-6">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <h3 className="font-display text-lg font-bold text-[#FFF4E4]">
-                            Team Details · {selectedEvent.title}
-                          </h3>
-                          <p className="text-xs text-[#B6AEBD]">
-                            Squad size: {selectedEvent.minTeamSize}–{selectedEvent.maxTeamSize}{' '}
-                            members (including Lead: {form.studentName || 'You'}).
-                          </p>
-                        </div>
+                  {/* Per-Event Squad Details for every selected Team Event */}
+                  {selectedEvents
+                    .filter((ev) => ev.isTeam)
+                    .map((ev) => {
+                      const team = form.teamByEvent[ev.id] || buildInitialTeamEntry(ev);
+                      const evErr = teamErrors[ev.id] || {};
+                      return (
+                        <div
+                          key={ev.id}
+                          className="space-y-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5 sm:p-6"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h3 className="font-display text-lg font-bold text-[#FFF4E4]">
+                                Team Details · {ev.title}
+                              </h3>
+                              <p className="text-xs text-[#B6AEBD]">
+                                Squad size: {ev.minTeamSize}–{ev.maxTeamSize} members (including
+                                Lead: {form.studentName || 'You'}).
+                              </p>
+                            </div>
 
-                        {form.teamMembers.length < selectedEvent.maxTeamSize - 1 && (
-                          <button
-                            type="button"
-                            onClick={addTeamMember}
-                            className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#D7FF3F] px-3.5 py-1.5 font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                            <span>Add Teammate</span>
-                          </button>
-                        )}
-                      </div>
-
-                      <div>
-                        <label htmlFor="reg-team-name" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                          Team / Crew Name {selectedEvent.minTeamSize > 1 ? '*' : '(Optional)'}
-                        </label>
-                        <input
-                          id="reg-team-name"
-                          type="text"
-                          value={form.teamName}
-                          onChange={(e) => updateField('teamName', e.target.value)}
-                          placeholder="e.g., Neon Pulse Crew"
-                          className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                        />
-                        {errors.teamName && (
-                          <p className="mt-1.5 text-xs text-[#FF287B]">{errors.teamName}</p>
-                        )}
-                      </div>
-
-                      {form.teamMembers.length > 0 && (
-                        <div className="space-y-2.5">
-                          <p className="font-mono-tech text-[11px] tracking-wider text-[#B6AEBD] uppercase">
-                            Additional Team Members ({form.teamMembers.length})
-                          </p>
-                          {form.teamMembers.map((member, idx) => (
-                            <div
-                              key={idx}
-                              className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center"
-                            >
-                              <input
-                                type="text"
-                                aria-label={`Teammate ${idx + 2} Name`}
-                                value={member.name}
-                                onChange={(e) => updateTeamMember(idx, 'name', e.target.value)}
-                                placeholder={`Member #${idx + 2} Full Name`}
-                                className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-6"
-                              />
-                              <input
-                                type="text"
-                                aria-label={`Teammate ${idx + 2} Department`}
-                                value={member.department}
-                                onChange={(e) => updateTeamMember(idx, 'department', e.target.value)}
-                                placeholder="Department (optional)"
-                                className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-5"
-                              />
+                            {team.teamMembers.length < ev.maxTeamSize - 1 && (
                               <button
                                 type="button"
-                                aria-label={`Remove teammate ${idx + 2}`}
-                                disabled={form.teamMembers.length <= selectedEvent.minTeamSize - 1}
-                                onClick={() => removeTeamMember(idx)}
-                                className="flex min-h-[44px] items-center justify-center border border-[#FFF4E4]/15 text-[#B6AEBD] hover:border-[#FF287B] hover:text-[#FF287B] disabled:opacity-30 sm:col-span-1"
+                                onClick={() => addTeamMemberForEvent(ev)}
+                                className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#D7FF3F] px-3.5 py-1.5 font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
                               >
-                                <Trash2 className="h-4 w-4" />
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>Add Teammate</span>
                               </button>
+                            )}
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor={`reg-team-name-${ev.id}`}
+                              className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
+                            >
+                              Team / Crew Name {ev.minTeamSize > 1 ? '*' : '(Optional)'}
+                            </label>
+                            <input
+                              id={`reg-team-name-${ev.id}`}
+                              type="text"
+                              value={team.teamName}
+                              onChange={(e) => updateEventTeamName(ev.id, e.target.value)}
+                              placeholder={`e.g., Neon Pulse (${ev.title})`}
+                              className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                            />
+                            {evErr.teamName && (
+                              <p className="mt-1.5 text-xs text-[#FF287B]">{evErr.teamName}</p>
+                            )}
+                          </div>
+
+                          {team.teamMembers.length > 0 && (
+                            <div className="space-y-2.5">
+                              <p className="font-mono-tech text-[11px] tracking-wider text-[#B6AEBD] uppercase">
+                                Additional Team Members ({team.teamMembers.length})
+                              </p>
+                              {team.teamMembers.map((member, idx) => (
+                                <div
+                                  key={idx}
+                                  className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center"
+                                >
+                                  <input
+                                    type="text"
+                                    aria-label={`${ev.title} Teammate ${idx + 2} Name`}
+                                    value={member.name}
+                                    onChange={(e) =>
+                                      updateTeamMemberForEvent(ev.id, idx, 'name', e.target.value)
+                                    }
+                                    placeholder={`Member #${idx + 2} Full Name`}
+                                    className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-6"
+                                  />
+                                  <input
+                                    type="text"
+                                    aria-label={`${ev.title} Teammate ${idx + 2} Department`}
+                                    value={member.department}
+                                    onChange={(e) =>
+                                      updateTeamMemberForEvent(
+                                        ev.id,
+                                        idx,
+                                        'department',
+                                        e.target.value
+                                      )
+                                    }
+                                    placeholder="Department (optional)"
+                                    className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-5"
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove teammate ${idx + 2} from ${ev.title}`}
+                                    disabled={team.teamMembers.length <= ev.minTeamSize - 1}
+                                    onClick={() => removeTeamMemberForEvent(ev, idx)}
+                                    className="flex min-h-[44px] items-center justify-center border border-[#FFF4E4]/15 text-[#B6AEBD] hover:border-[#FF287B] hover:text-[#FF287B] disabled:opacity-30 sm:col-span-1"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              ))}
                             </div>
-                          ))}
+                          )}
+                          {evErr.teamMembers && (
+                            <p className="text-xs text-[#FF287B]">{evErr.teamMembers}</p>
+                          )}
                         </div>
-                      )}
-                      {errors.teamMembers && (
-                        <p className="text-xs text-[#FF287B]">{errors.teamMembers}</p>
-                      )}
-                    </div>
-                  )}
+                      );
+                    })}
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                     <button
@@ -879,7 +1099,7 @@ export default function RegistrationPage() {
                       onClick={handleNext}
                       className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-7 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase"
                     >
-                      <span>Verify Details</span>
+                      <span>Verify Details ({selectedEvents.length} Selected)</span>
                       <ArrowRight className="h-4 w-4" />
                     </MagneticButton>
                   </div>
@@ -897,11 +1117,11 @@ export default function RegistrationPage() {
                 >
                   <div>
                     <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
-                      Step 03 · Verify Details & Guidelines
+                      Step 03 · Verify Details &amp; Guidelines
                     </h2>
                     <p className="mt-1 text-sm text-[#B6AEBD]">
-                      Confirm your participant credentials and event roster before entering the
-                      payment session.
+                      Confirm your participant credentials and selected events before entering the
+                      one-time payment session.
                     </p>
                   </div>
 
@@ -918,43 +1138,63 @@ export default function RegistrationPage() {
                     </div>
                     <div>
                       <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Contact & Event
+                        Contact &amp; Total Events
                       </span>
-                      <p className="mt-1 font-bold text-[#D7FF3F]">{selectedEvent.title}</p>
-                      <p className="text-xs text-[#B6AEBD]">
-                        {selectedEvent.scheduleDay} · {selectedEvent.venue}
+                      <p className="mt-1 font-bold text-[#D7FF3F]">
+                        {selectedEvents.length} Event{selectedEvents.length > 1 ? 's' : ''} (Separate QR Per Event)
                       </p>
-                      <p className="text-xs text-[#B6AEBD]">
-                        {form.email} · {form.mobile}
-                      </p>
+                      <p className="text-xs text-[#B6AEBD]">{form.email}</p>
+                      <p className="text-xs text-[#B6AEBD]">{form.mobile}</p>
                     </div>
-                    {selectedEvent.isTeam && (
-                      <div className="border-t border-[#FFF4E4]/10 pt-3 sm:col-span-2">
-                        <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                          Team Roster
-                        </span>
-                        <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
-                          {form.teamName || 'Individual Entry'} ·{' '}
-                          {1 + form.teamMembers.filter((m) => m.name.trim().length >= 2).length}{' '}
-                          Participant(s)
-                        </p>
+
+                    <div className="space-y-2 border-t border-[#FFF4E4]/10 pt-3 sm:col-span-2">
+                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                        Selected Events &amp; Squads
+                      </span>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {selectedEvents.map((ev) => {
+                          const team = form.teamByEvent[ev.id];
+                          const count = ev.isTeam
+                            ? 1 +
+                              (team?.teamMembers || []).filter((m) => m.name.trim().length >= 2)
+                                .length
+                            : 1;
+                          return (
+                            <div
+                              key={ev.id}
+                              className="border border-[#FFF4E4]/10 bg-[#11111B] p-3"
+                            >
+                              <p className="font-display text-sm font-bold text-[#FFF4E4]">
+                                {ev.title}
+                              </p>
+                              <p className="text-xs text-[#B6AEBD]">
+                                {ev.scheduleDay} · {ev.venue}
+                              </p>
+                              {ev.isTeam && (
+                                <p className="mt-1 text-xs text-[#D7FF3F]">
+                                  Team: {team?.teamName || 'Squad'} ({count} members)
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
-                    )}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 border border-[#FFF4E4]/15 bg-[#09090F] p-5">
                     <div>
                       <span className="font-mono-tech text-xs text-[#B6AEBD] uppercase">
-                        Registration Fee
+                        One-Time All-Events Fee (Pay Once)
                       </span>
                       <p className="font-display mt-1 text-2xl font-bold text-[#FFF4E4]">
-                        {isPaidFeeActive ? `₹${feeAmountValue}` : selectedEvent.feeDisplay}
+                        {feeDisplayLabel}
                       </p>
                     </div>
                     <span className="bg-[#D7FF3F]/15 px-3 py-1 font-mono-tech text-[11px] font-semibold text-[#D7FF3F]">
                       {isPaidFeeActive
-                        ? 'Payment Required in Next Step'
-                        : 'Configurable · Pay via UPI or Atrium Desk'}
+                        ? 'Single Payment Covers All Events'
+                        : 'One-Time Pass · Pay via UPI or Atrium Desk'}
                     </span>
                   </div>
 
@@ -986,7 +1226,7 @@ export default function RegistrationPage() {
                       className="inline-flex min-h-[48px] items-center gap-2 border border-[#FFF4E4]/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
                     >
                       <ArrowLeft className="h-4 w-4" />
-                      <span>Modify Event</span>
+                      <span>Modify Events</span>
                     </button>
 
                     <MagneticButton
@@ -1020,11 +1260,11 @@ export default function RegistrationPage() {
                         Active Checkout · {paymentSessionId}
                       </span>
                       <h2 className="font-display mt-1 text-2xl font-bold text-[#FFF4E4]">
-                        Step 04 · Payment Session
+                        Step 04 · One-Time Payment Session
                       </h2>
                       <p className="mt-1 text-sm text-[#B6AEBD]">
-                        Select your payment mode to complete this session and generate your PDF
-                        festival pass.
+                        Complete one payment session for all {selectedEvents.length} selected
+                        event(s) to generate your separate check-in QR passes.
                       </p>
                     </div>
 
@@ -1052,22 +1292,23 @@ export default function RegistrationPage() {
                     </div>
                   </div>
 
-                  {/* Fee & Order Summary */}
+                  {/* Single Fee & Order Summary */}
                   <div className="flex flex-wrap items-center justify-between gap-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5">
-                    <div>
+                    <div className="space-y-1">
                       <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Event Pass Order · {selectedEvent.title}
+                        All-Events Registration Bundle · {selectedEvents.length} Pass
+                        {selectedEvents.length > 1 ? 'es' : ''}
                       </span>
-                      <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
-                        {form.studentName} · {selectedEvent.participationType}
+                      <p className="text-sm font-semibold text-[#FFF4E4]">
+                        {form.studentName} · {selectedEvents.map((e) => e.title).join(', ')}
                       </p>
                     </div>
                     <div className="text-right">
                       <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Payable Amount
+                        One-Time Payable Amount
                       </span>
                       <p className="font-display text-2xl font-extrabold text-[#D7FF3F]">
-                        {isPaidFeeActive ? `₹${feeAmountValue}` : selectedEvent.feeDisplay}
+                        {feeDisplayLabel}
                       </p>
                     </div>
                   </div>
@@ -1179,8 +1420,8 @@ export default function RegistrationPage() {
 
                           <p className="text-xs text-[#B6AEBD]">
                             {isPaidFeeActive
-                              ? `Pay ₹${feeAmountValue} via UPI and enter the 12-digit UTR / transaction ID to bind it to your PDF pass.`
-                              : 'Event fee is currently TBA / configurable. If you are logging an advance UPI reference, enter it above, or switch to On-Campus Desk.'}
+                              ? `Pay ₹${oneTimeFeeAmount} once via UPI for all ${selectedEvents.length} selected event(s) and enter the UTR / transaction ID.`
+                              : 'Event fee is currently TBA / configurable. Enter an advance UPI reference if paying online, or switch to On-Campus Desk.'}
                           </p>
                         </div>
                       </div>
@@ -1295,7 +1536,7 @@ export default function RegistrationPage() {
                               {festivalConfig.payment.deskNote}.{' '}
                               {isPaidFeeActive
                                 ? 'Enter your pre-issued campus fee receipt number below.'
-                                : 'Since the event fee is configurable / TBA, your stage pass locks immediately and any applicable fee can be verified at check-in.'}
+                                : 'Your one-time multi-event registration locks immediately and separate check-in QR passes will be issued for every selected event.'}
                             </p>
                           </div>
                         </div>
@@ -1346,14 +1587,18 @@ export default function RegistrationPage() {
                     >
                       <CheckCircle2 className="h-4 w-4" />
                       <span>
-                        {submitting ? 'Generating Festival Pass...' : 'Complete Payment & Generate Pass'}
+                        {submitting
+                          ? 'Generating Event Passes...'
+                          : `Complete Payment & Generate ${selectedEvents.length} Pass${
+                              selectedEvents.length > 1 ? 'es' : ''
+                            }`}
                       </span>
                     </MagneticButton>
                   </div>
                 </motion.form>
               )}
 
-              {step === 5 && confirmedPass && (
+              {step === 5 && confirmedPasses.length > 0 && (
                 <motion.div
                   key="step-5"
                   initial={prefersReduced ? false : { opacity: 0, scale: 0.96 }}
@@ -1366,130 +1611,160 @@ export default function RegistrationPage() {
                       <CheckCircle2 className="h-8 w-8 text-[#D7FF3F]" />
                       <div>
                         <span className="font-mono-tech text-xs tracking-widest text-[#D7FF3F] uppercase">
-                          Registration & Payment Session Confirmed
+                          {confirmedPasses.length} Event Pass
+                          {confirmedPasses.length > 1 ? 'es' : ''} Confirmed · One-Time Fee
                         </span>
                         <h2 className="font-display text-2xl font-extrabold text-[#FFF4E4] sm:text-3xl">
-                          Your SARVAM 2027 Stage Pass Is Ready
+                          Your Separate Event Check-In QR Passes
                         </h2>
                       </div>
                     </div>
-                    <span className="border border-[#D7FF3F] bg-[#D7FF3F]/15 px-4 py-2 font-mono-tech text-base font-bold text-[#D7FF3F]">
-                      {confirmedPass.registrationCode}
-                    </span>
-                  </div>
 
-                  {/* Visual Stage Pass Ticket Preview */}
-                  <div className="overflow-hidden border border-[#D7FF3F]/40 bg-[#09090F]">
-                    <div className="grid grid-cols-3 h-1.5">
-                      <div className="bg-[#D7FF3F]" />
-                      <div className="bg-[#FF287B]" />
-                      <div className="bg-[#7938FF]" />
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
-                      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:col-span-9">
-                        <div>
-                          <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                            Participant / Lead
-                          </span>
-                          <p className="font-display mt-1 text-lg font-bold text-[#FFF4E4]">
-                            {confirmedPass.studentName}
-                          </p>
-                          <p className="text-xs text-[#B6AEBD]">{confirmedPass.collegeName}</p>
-                          <p className="text-xs text-[#B6AEBD]">
-                            {confirmedPass.department} · {confirmedPass.yearOfStudy}
-                          </p>
-                        </div>
-
-                        <div>
-                          <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                            Registered Event
-                          </span>
-                          <p className="font-display mt-1 text-lg font-bold text-[#D7FF3F]">
-                            {confirmedPass.eventTitle}
-                          </p>
-                          <p className="text-xs text-[#B6AEBD]">
-                            {confirmedPass.participationType}
-                            {confirmedPass.teamName
-                              ? ` · ${confirmedPass.teamName} (${confirmedPass.teamCount})`
-                              : ''}
-                          </p>
-                          <p className="text-xs text-[#B6AEBD]">
-                            {confirmedPass.scheduleDay}
-                            {confirmedPass.timeSlot ? ` · ${confirmedPass.timeSlot}` : ''}
-                          </p>
-                        </div>
-
-                        <div>
-                          <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                            Arena Venue
-                          </span>
-                          <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
-                            {confirmedPass.venue}
-                          </p>
-                        </div>
-
-                        <div>
-                          <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                            Payment & Check-In Status
-                          </span>
-                          <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
-                            {Number(confirmedPass.feeAmount) > 0
-                              ? `₹${confirmedPass.feeAmount}`
-                              : confirmedPass.feeDisplay}{' '}
-                            · {confirmedPass.paymentMethod || 'Desk Verification'}
-                          </p>
-                          {confirmedPass.paymentReference && (
-                            <p className="font-mono-tech text-[11px] text-[#B6AEBD]">
-                              Ref: {confirmedPass.paymentReference}
-                            </p>
-                          )}
-                          <p className="mt-0.5 text-xs font-medium text-[#FF287B]">
-                            {confirmedPass.paymentStatus}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col items-center justify-center border-t border-[#FFF4E4]/12 pt-5 lg:col-span-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
-                        {passQrDataUrl ? (
-                          <img
-                            src={passQrDataUrl}
-                            alt={`QR Pass ${confirmedPass.registrationCode}`}
-                            className="h-32 w-32 border border-[#FFF4E4]/20 bg-[#FFF4E4] p-1.5"
-                          />
-                        ) : (
-                          <div className="flex h-32 w-32 items-center justify-center border border-[#FFF4E4]/15 text-xs text-[#B6AEBD]">
-                            QR Ready
-                          </div>
-                        )}
-                        <span className="mt-2 font-mono-tech text-[10px] tracking-wider text-[#D7FF3F] uppercase">
-                          Scan at Atrium Desk
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={handleDownloadPdfPass}
-                      disabled={downloadingPdf}
-                      className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-6 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-60"
-                    >
-                      <Download className="h-4 w-4" />
-                      <span>
-                        {downloadingPdf ? 'Generating PDF Pass...' : 'Download Official Pass (PDF)'}
+                    {confirmedBundleCode && (
+                      <span className="border border-[#7938FF] bg-[#7938FF]/15 px-4 py-2 font-mono-tech text-sm font-bold text-[#FFF4E4]">
+                        Bundle: {confirmedBundleCode}
                       </span>
-                    </button>
+                    )}
+                  </div>
 
-                    <button
-                      type="button"
-                      onClick={registerAnotherEvent}
-                      className="inline-flex min-h-[48px] items-center gap-2 border border-[#FFF4E4]/20 px-6 py-3 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase hover:border-[#FF287B]"
-                    >
-                      <RefreshCw className="h-4 w-4 text-[#FF287B]" />
-                      <span>Register For Another Event</span>
-                    </button>
+                  {/* Top Action Bar for Downloading All Passes Combined */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border border-[#D7FF3F]/30 bg-[#09090F] p-4">
+                    <p className="text-xs text-[#B6AEBD] sm:text-sm">
+                      Present each event&apos;s{' '}
+                      <strong className="text-[#FFF4E4]">individual QR code</strong> at that
+                      arena&apos;s check-in desk.
+                    </p>
+                    <div className="flex flex-wrap gap-2.5">
+                      {confirmedPasses.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleDownloadAllPdf}
+                          disabled={Boolean(downloadingKey)}
+                          className="inline-flex min-h-[44px] items-center gap-2 bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-60"
+                        >
+                          <Download className="h-4 w-4" />
+                          <span>
+                            {downloadingKey === 'ALL'
+                              ? 'Generating PDF...'
+                              : `Download All ${confirmedPasses.length} Passes (PDF)`}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={registerMoreEvents}
+                        className="inline-flex min-h-[44px] items-center gap-2 border border-[#FFF4E4]/20 px-4 py-2.5 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase hover:border-[#FF287B]"
+                      >
+                        <RefreshCw className="h-4 w-4 text-[#FF287B]" />
+                        <span>Register More Events</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Individual Event Pass Cards — Separate QR Code Per Event */}
+                  <div className="space-y-5">
+                    {confirmedPasses.map((pass, idx) => (
+                      <div
+                        key={pass.registrationCode}
+                        className="overflow-hidden border border-[#D7FF3F]/40 bg-[#09090F]"
+                      >
+                        <div className="grid h-1.5 grid-cols-3">
+                          <div className="bg-[#D7FF3F]" />
+                          <div className="bg-[#FF287B]" />
+                          <div className="bg-[#7938FF]" />
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
+                          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:col-span-9">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#FFF4E4]/10 pb-3 sm:col-span-2">
+                              <div>
+                                <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                  Event Pass #{idx + 1} of {confirmedPasses.length}
+                                </span>
+                                <h3 className="font-display text-xl font-extrabold text-[#D7FF3F]">
+                                  {pass.eventTitle}
+                                </h3>
+                              </div>
+                              <span className="border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-1.5 font-mono-tech text-sm font-bold text-[#D7FF3F]">
+                                {pass.registrationCode}
+                              </span>
+                            </div>
+
+                            <div>
+                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                Participant / Lead
+                              </span>
+                              <p className="font-display mt-1 text-base font-bold text-[#FFF4E4]">
+                                {pass.studentName}
+                              </p>
+                              <p className="text-xs text-[#B6AEBD]">{pass.collegeName}</p>
+                              <p className="text-xs text-[#B6AEBD]">
+                                {pass.department} · {pass.yearOfStudy}
+                              </p>
+                            </div>
+
+                            <div>
+                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                Arena &amp; Schedule
+                              </span>
+                              <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
+                                {pass.venue}
+                              </p>
+                              <p className="text-xs text-[#B6AEBD]">
+                                {pass.scheduleDay}
+                                {pass.timeSlot ? ` · ${pass.timeSlot}` : ''}
+                              </p>
+                              <p className="text-xs text-[#B6AEBD]">
+                                {pass.participationType}
+                                {pass.teamName ? ` · ${pass.teamName} (${pass.teamCount})` : ''}
+                              </p>
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                One-Time Payment &amp; Check-In Status
+                              </span>
+                              <p className="mt-1 text-xs font-semibold text-[#FFF4E4]">
+                                {pass.feeDisplay} · {pass.paymentMethod || 'Desk Verification'}
+                                {pass.paymentReference ? ` (Ref: ${pass.paymentReference})` : ''} ·{' '}
+                                <span className="text-[#FF287B]">{pass.paymentStatus}</span>
+                              </p>
+                            </div>
+                          </div>
+
+                          {/* Separate QR Stub for This Event */}
+                          <div className="flex flex-col items-center justify-center gap-3 border-t border-[#FFF4E4]/12 pt-5 lg:col-span-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
+                            {passQrMap[pass.registrationCode] ? (
+                              <img
+                                src={passQrMap[pass.registrationCode]}
+                                alt={`Check-in QR for ${pass.eventTitle} (${pass.registrationCode})`}
+                                className="h-32 w-32 border border-[#FFF4E4]/20 bg-[#FFF4E4] p-1.5"
+                              />
+                            ) : (
+                              <div className="flex h-32 w-32 items-center justify-center border border-[#FFF4E4]/15 text-xs text-[#B6AEBD]">
+                                Generating QR...
+                              </div>
+                            )}
+                            <span className="text-center font-mono-tech text-[10px] tracking-wider text-[#D7FF3F] uppercase">
+                              Check-In QR · {pass.eventTitle}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadSinglePdf(pass)}
+                              disabled={Boolean(downloadingKey)}
+                              className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-2 font-mono-tech text-[11px] font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F] disabled:opacity-60"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              <span>
+                                {downloadingKey === pass.registrationCode
+                                  ? 'Generating...'
+                                  : 'Download PDF'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </motion.div>
               )}

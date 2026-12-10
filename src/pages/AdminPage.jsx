@@ -859,6 +859,11 @@ export default function AdminPage() {
                                     {reg.teamName} ({1 + (reg.teamMembers?.length || 0)})
                                   </span>
                                 )}
+                                {reg.bundleCode && (
+                                  <span className="rounded border border-[#FFF4E4]/20 bg-[#11111B] px-2 py-0.5 font-mono text-[11px] text-[#B6AEBD]">
+                                    {reg.bundleCode}
+                                  </span>
+                                )}
                                 {reg.checkedInAt && (
                                   <span className="inline-flex items-center gap-1 rounded border border-[#D7FF3F]/60 bg-[#D7FF3F]/15 px-2.5 py-0.5 text-xs font-semibold text-[#D7FF3F]">
                                     <CheckCircle2 className="h-3 w-3" />

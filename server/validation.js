@@ -91,7 +91,7 @@ export function buildRegistrationSchema(eventsById) {
           const digits = val.replace(/\D/g, '');
           return digits.length >= 10 && digits.length <= 13;
         }, 'Enter a valid 10-digit mobile number.'),
-      eventId: z.string().trim().min(1, 'Select an event category.'),
+      eventId: z.string().trim().optional().default(''),
       teamName: z.string().optional().default('').transform(sanitizePlainText),
       teamMembers: z
         .array(
@@ -100,6 +100,25 @@ export function buildRegistrationSchema(eventsById) {
             department: z.string().optional().default('').transform(sanitizePlainText),
           })
         )
+        .optional()
+        .default([]),
+      events: z
+        .array(
+          z.object({
+            eventId: z.string().trim().min(1, 'Select an event category.'),
+            teamName: z.string().optional().default('').transform(sanitizePlainText),
+            teamMembers: z
+              .array(
+                z.object({
+                  name: z.string().transform(sanitizePlainText),
+                  department: z.string().optional().default('').transform(sanitizePlainText),
+                })
+              )
+              .optional()
+              .default([]),
+          })
+        )
+        .max(25, 'Too many events in a single registration.')
         .optional()
         .default([]),
       paymentMethod: z
@@ -112,46 +131,86 @@ export function buildRegistrationSchema(eventsById) {
       }),
     })
     .superRefine((data, ctx) => {
-      const ev = eventsById.get(data.eventId);
-      if (!ev) {
+      const entries =
+        Array.isArray(data.events) && data.events.length > 0
+          ? data.events
+          : data.eventId
+          ? [
+              {
+                eventId: data.eventId,
+                teamName: data.teamName,
+                teamMembers: data.teamMembers,
+              },
+            ]
+          : [];
+
+      if (entries.length === 0) {
         ctx.addIssue({
           code: 'custom',
           path: ['eventId'],
-          message: 'Selected event is not part of the active SARVAM 2027 catalog.',
+          message: 'Select at least one event to proceed.',
         });
         return;
       }
 
-      const activeMembers = (data.teamMembers || []).filter((m) => m.name.length >= 2);
+      const seenEventIds = new Set();
+      let anyPaidRequired = false;
 
-      if (ev.isTeam && ev.minTeamSize > 1) {
-        if (!data.teamName || data.teamName.length < 2) {
+      entries.forEach((entry, idx) => {
+        if (seenEventIds.has(entry.eventId)) {
           ctx.addIssue({
             code: 'custom',
-            path: ['teamName'],
-            message: `Team name is required for ${ev.title}.`,
+            path: ['eventId'],
+            message: 'Duplicate event selected in the same registration.',
           });
+          return;
         }
-        const totalCount = 1 + activeMembers.length;
-        if (totalCount < ev.minTeamSize) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['teamMembers'],
-            message: `${ev.title} requires at least ${ev.minTeamSize} participants (add ${
-              ev.minTeamSize - totalCount
-            } more team member${ev.minTeamSize - totalCount === 1 ? '' : 's'}).`,
-          });
-        }
-        if (totalCount > ev.maxTeamSize) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['teamMembers'],
-            message: `${ev.title} allows a maximum of ${ev.maxTeamSize} participants.`,
-          });
-        }
-      }
+        seenEventIds.add(entry.eventId);
 
-      if (ev.paymentRequired && Number(ev.feeAmount) > 0) {
+        const ev = eventsById.get(entry.eventId);
+        if (!ev) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['eventId'],
+            message: 'Selected event is not part of the active SARVAM 2027 catalog.',
+          });
+          return;
+        }
+
+        if (ev.paymentRequired && Number(ev.feeAmount) > 0) {
+          anyPaidRequired = true;
+        }
+
+        const activeMembers = (entry.teamMembers || []).filter((m) => m.name.length >= 2);
+        if (ev.isTeam && ev.minTeamSize > 1) {
+          if (!entry.teamName || entry.teamName.length < 2) {
+            ctx.addIssue({
+              code: 'custom',
+              path: entries.length > 1 ? ['events', idx, 'teamName'] : ['teamName'],
+              message: `Team name is required for ${ev.title}.`,
+            });
+          }
+          const totalCount = 1 + activeMembers.length;
+          if (totalCount < ev.minTeamSize) {
+            ctx.addIssue({
+              code: 'custom',
+              path: entries.length > 1 ? ['events', idx, 'teamMembers'] : ['teamMembers'],
+              message: `${ev.title} requires at least ${ev.minTeamSize} participants (add ${
+                ev.minTeamSize - totalCount
+              } more team member${ev.minTeamSize - totalCount === 1 ? '' : 's'}).`,
+            });
+          }
+          if (totalCount > ev.maxTeamSize) {
+            ctx.addIssue({
+              code: 'custom',
+              path: entries.length > 1 ? ['events', idx, 'teamMembers'] : ['teamMembers'],
+              message: `${ev.title} allows a maximum of ${ev.maxTeamSize} participants.`,
+            });
+          }
+        }
+      });
+
+      if (anyPaidRequired) {
         if (!data.paymentReference || data.paymentReference.length < 6) {
           ctx.addIssue({
             code: 'custom',
@@ -295,9 +354,13 @@ export const scheduleUpdateSchema = z.object({
 export function formatZodErrors(zodError) {
   const fieldErrors = {};
   for (const issue of zodError.issues || []) {
-    const key = issue.path?.[0] ? String(issue.path[0]) : '_form';
-    if (!fieldErrors[key]) {
-      fieldErrors[key] = issue.message;
+    const fullKey = issue.path?.length ? issue.path.map(String).join('.') : '_form';
+    const rootKey = issue.path?.[0] ? String(issue.path[0]) : '_form';
+    if (!fieldErrors[fullKey]) {
+      fieldErrors[fullKey] = issue.message;
+    }
+    if (!fieldErrors[rootKey]) {
+      fieldErrors[rootKey] = issue.message;
     }
   }
   return fieldErrors;

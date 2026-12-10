@@ -71,9 +71,13 @@ export function fetchLiveSchedule() {
   return requestJson('/api/schedule', { method: 'GET' });
 }
 
-export function checkRegistrationDuplicate({ eventId, email, mobile }) {
+export function checkRegistrationDuplicate({ eventId, eventIds, email, mobile }) {
   const params = new URLSearchParams();
-  if (eventId) params.set('eventId', eventId);
+  if (Array.isArray(eventIds) && eventIds.length > 0) {
+    params.set('eventIds', eventIds.join(','));
+  } else if (eventId) {
+    params.set('eventId', eventId);
+  }
   if (email) params.set('email', email);
   if (mobile) params.set('mobile', mobile);
   return requestJson(`/api/registrations/check?${params.toString()}`, {

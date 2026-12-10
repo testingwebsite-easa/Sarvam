@@ -19,7 +19,9 @@ export function buildPassQrPayload(passData) {
   return JSON.stringify({
     festival: 'SARVAM 2027',
     code: passData.registrationCode,
+    ...(passData.bundleCode ? { bundle: passData.bundleCode } : {}),
     event: passData.eventId || passData.eventTitle,
+    eventTitle: passData.eventTitle,
     name: passData.studentName,
     college: passData.collegeName,
     payment: passData.paymentStatus,
@@ -61,19 +63,10 @@ export async function generateUpiQrDataUrl({ upiId, payeeName, amount, note }, s
   });
 }
 
-/**
- * Generates and downloads an official SARVAM 2027 Festival Pass PDF
- * formatted as a printable A4 stage credential with scannable QR verification.
- */
-export async function downloadFestivalPassPdf(passData) {
-  if (!passData) return;
-
-  const doc = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-    compress: true,
-  });
+async function renderPassPageOnDoc(doc, passData, pageIndex = 0, totalPages = 1) {
+  if (pageIndex > 0) {
+    doc.addPage('a4', 'portrait');
+  }
 
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -379,7 +372,9 @@ export async function downloadFestivalPassPdf(passData) {
   doc.setTextColor(95, 90, 108);
   doc.text(
     pdfSafeText(
-      `Issued: ${new Date(passData.createdAt || Date.now()).toLocaleString()}  |  SARVAM 2027 Portal`
+      `Issued: ${new Date(passData.createdAt || Date.now()).toLocaleString()}${
+        passData.bundleCode ? `  |  Bundle: ${passData.bundleCode}` : ''
+      }${totalPages > 1 ? `  |  Pass ${pageIndex + 1} of ${totalPages}` : ''}`
     ),
     margin + 6,
     footerY + 2
@@ -387,6 +382,48 @@ export async function downloadFestivalPassPdf(passData) {
   doc.text(pdfSafeText(`PASS ID: ${passData.registrationCode}`), pageWidth - margin - 6, footerY + 2, {
     align: 'right',
   });
+}
 
+/**
+ * Generates and downloads an official SARVAM 2027 Festival Pass PDF
+ * for a single event pass with its dedicated check-in QR code.
+ */
+export async function downloadFestivalPassPdf(passData) {
+  if (!passData) return;
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+  await renderPassPageOnDoc(doc, passData, 0, 1);
   doc.save(`${passData.registrationCode || 'SARVAM2027-PASS'}.pdf`);
+}
+
+/**
+ * Generates a combined multi-page PDF where each registered event has its own
+ * dedicated page and separate scannable QR code for event check-in.
+ */
+export async function downloadAllFestivalPassesPdf(passes, bundleCode = '') {
+  const list = Array.isArray(passes) ? passes.filter(Boolean) : [];
+  if (list.length === 0) return;
+  if (list.length === 1) {
+    return downloadFestivalPassPdf(list[0]);
+  }
+
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  for (let i = 0; i < list.length; i++) {
+    await renderPassPageOnDoc(doc, list[i], i, list.length);
+  }
+
+  const filename = bundleCode
+    ? `${bundleCode}-ALL-PASSES.pdf`
+    : `${list[0].registrationCode}-ALL-PASSES.pdf`;
+  doc.save(filename);
 }

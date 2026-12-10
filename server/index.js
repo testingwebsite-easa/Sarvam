@@ -14,7 +14,7 @@ import {
   checkLoginLockout,
   clearLoginFailures,
   createInquiryRecord,
-  createRegistrationRecord,
+  createRegistrationRecords,
   deleteRegistrationById,
   getDbInfo,
   getPublicStats,
@@ -294,17 +294,35 @@ app.get('/api/registrations/stats', async (_req, res) => {
 });
 
 app.get('/api/registrations/check', checkLimiter, async (req, res) => {
-  const eventId = String(req.query.eventId || '').trim();
+  const rawEventIds = String(req.query.eventIds || '').trim();
+  const singleEventId = String(req.query.eventId || '').trim();
   const email = String(req.query.email || '').trim();
   const mobile = String(req.query.mobile || '').trim();
 
   const eventsMap = await getLiveEventsMap();
-  if (!eventId || !eventsMap.has(eventId)) {
+  const eventIds = rawEventIds
+    ? rawEventIds
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    : singleEventId
+    ? [singleEventId]
+    : [];
+
+  if (eventIds.length === 0 || eventIds.some((id) => !eventsMap.has(id))) {
     return res.status(400).json({ ok: false, message: 'Invalid event selected.' });
   }
 
-  const result = await checkDuplicateRegistration({ email, mobile, eventId });
-  return res.json({ ok: true, ...result });
+  const result = await checkDuplicateRegistration({ email, mobile, eventIds });
+  const conflictEvent = result.eventId ? eventsMap.get(result.eventId) : null;
+  return res.json({
+    ok: true,
+    ...result,
+    message:
+      result.duplicate && conflictEvent
+        ? `${result.message.replace(/the selected event\.?$/i, conflictEvent.title)}`
+        : result.message,
+  });
 });
 
 app.post('/api/registrations', writeLimiter, async (req, res) => {
@@ -321,29 +339,67 @@ app.post('/api/registrations', writeLimiter, async (req, res) => {
   }
 
   const input = parsed.data;
-  const event = eventsMap.get(input.eventId);
-  const registrationCode = generatePassCode('SRV27');
-  const createdAt = new Date().toISOString();
+  const requestedEntries =
+    Array.isArray(input.events) && input.events.length > 0
+      ? input.events
+      : [
+          {
+            eventId: input.eventId,
+            teamName: input.teamName,
+            teamMembers: input.teamMembers,
+          },
+        ];
 
-  const teamMembersClean = event.isTeam
-    ? (input.teamMembers || []).filter((m) => m.name.length >= 2)
-    : [];
+  const createdAt = new Date().toISOString();
+  const bundleCode = requestedEntries.length > 1 ? generatePassCode('BDL27') : null;
+  const resolvedEvents = requestedEntries.map((entry) => ({
+    entry,
+    event: eventsMap.get(entry.eventId),
+  }));
+
+  const anyPaidRequired = resolvedEvents.some(
+    ({ event }) => event.paymentRequired && Number(event.feeAmount) > 0
+  );
+  // Single one-time pass fee across all selected events
+  const oneTimeFeeAmount = Math.max(
+    0,
+    ...resolvedEvents.map(({ event }) => Number(event.feeAmount || 0))
+  );
+  const feeLabel =
+    oneTimeFeeAmount > 0
+      ? `₹${oneTimeFeeAmount}${resolvedEvents.length > 1 ? ' (One-Time All-Events Pass)' : ''}`
+      : resolvedEvents.find(({ event }) => event.feeDisplay && event.feeDisplay !== 'To Be Announced')
+          ?.event.feeDisplay || 'To Be Announced';
+
   const hasPaidRef = Boolean(input.paymentReference && input.paymentReference.length >= 6);
-  const paymentStatus = event.paymentRequired
+  const basePaymentStatus = anyPaidRequired
     ? 'Verification Pending'
     : hasPaidRef && ['UPI', 'Card', 'NetBanking'].includes(input.paymentMethod)
     ? 'Pre-Payment Logged (Verification Pending)'
     : 'Pay at Desk / Fee TBA (Confirmed Slot)';
 
-  const resolvedPaymentMethod = event.paymentRequired
+  const resolvedPaymentMethod = anyPaidRequired
     ? input.paymentMethod
     : input.paymentMethod === 'Not Required'
     ? 'Desk Verification'
     : input.paymentMethod;
   const resolvedPaymentReference = hasPaidRef ? input.paymentReference : null;
 
-  try {
-    await createRegistrationRecord({
+  const recordsToInsert = [];
+  const passResponses = [];
+
+  resolvedEvents.forEach(({ entry, event }, idx) => {
+    const registrationCode = generatePassCode('SRV27');
+    const teamMembersClean = event.isTeam
+      ? (entry.teamMembers || []).filter((m) => m.name.length >= 2)
+      : [];
+    const passFeeAmount = idx === 0 ? oneTimeFeeAmount : 0;
+    const passPaymentStatus =
+      idx === 0 || resolvedEvents.length === 1
+        ? basePaymentStatus
+        : `${basePaymentStatus} · Covered under One-Time Pass`;
+
+    recordsToInsert.push({
       registrationCode,
       studentName: input.studentName,
       collegeName: input.collegeName,
@@ -353,43 +409,55 @@ app.post('/api/registrations', writeLimiter, async (req, res) => {
       mobile: input.mobile,
       eventId: event.id,
       eventTitle: event.title,
-      teamName: event.isTeam ? input.teamName : null,
+      teamName: event.isTeam ? entry.teamName : null,
       teamMembers: teamMembersClean,
-      paymentStatus,
+      paymentStatus: passPaymentStatus,
       paymentMethod: resolvedPaymentMethod,
       paymentReference: resolvedPaymentReference,
-      feeAmount: Number(event.feeAmount || 0),
+      feeAmount: passFeeAmount,
+      createdAt,
+      bundleCode,
+    });
+
+    passResponses.push({
+      registrationCode,
+      bundleCode,
+      studentName: input.studentName,
+      collegeName: input.collegeName,
+      department: input.department,
+      yearOfStudy: input.yearOfStudy,
+      email: input.email,
+      mobile: input.mobile,
+      eventId: event.id,
+      eventTitle: event.title,
+      category: event.category,
+      accent: event.accent,
+      participationType: event.participationType,
+      teamName: event.isTeam ? entry.teamName : null,
+      teamMembers: teamMembersClean,
+      teamCount: event.isTeam ? 1 + teamMembersClean.length : 1,
+      paymentStatus: passPaymentStatus,
+      paymentMethod: resolvedPaymentMethod,
+      paymentReference: resolvedPaymentReference,
+      feeAmount: oneTimeFeeAmount,
+      feeDisplay: feeLabel,
+      venue: event.venue,
+      scheduleDay: event.scheduleDay,
+      timeSlot: event.timeSlot,
       createdAt,
     });
+  });
+
+  try {
+    await createRegistrationRecords(recordsToInsert);
 
     return res.status(201).json({
       ok: true,
-      registration: {
-        registrationCode,
-        studentName: input.studentName,
-        collegeName: input.collegeName,
-        department: input.department,
-        yearOfStudy: input.yearOfStudy,
-        email: input.email,
-        mobile: input.mobile,
-        eventId: event.id,
-        eventTitle: event.title,
-        category: event.category,
-        accent: event.accent,
-        participationType: event.participationType,
-        teamName: event.isTeam ? input.teamName : null,
-        teamMembers: teamMembersClean,
-        teamCount: event.isTeam ? 1 + teamMembersClean.length : 1,
-        paymentStatus,
-        paymentMethod: resolvedPaymentMethod,
-        paymentReference: resolvedPaymentReference,
-        feeAmount: Number(event.feeAmount || 0),
-        feeDisplay: event.feeDisplay,
-        venue: event.venue,
-        scheduleDay: event.scheduleDay,
-        timeSlot: event.timeSlot,
-        createdAt,
-      },
+      bundleCode,
+      totalFeeAmount: oneTimeFeeAmount,
+      feeDisplay: feeLabel,
+      registration: passResponses[0],
+      registrations: passResponses,
     });
   } catch (err) {
     if (
@@ -400,6 +468,7 @@ app.post('/api/registrations', writeLimiter, async (req, res) => {
       return res.status(409).json({
         ok: false,
         code: 'DUPLICATE_REGISTRATION',
+        eventId: err.eventId,
         field:
           err.code === 'DUPLICATE_EMAIL'
             ? 'email'
