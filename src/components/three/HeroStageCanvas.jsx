@@ -8,23 +8,23 @@ function createBrushedMetalTexture() {
   canvas.width = 256;
   canvas.height = 256;
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#888888';
+  ctx.fillStyle = '#9E9270';
   ctx.fillRect(0, 0, 256, 256);
 
   for (let i = 0; i < 1600; i++) {
     const x = Math.random() * 256;
     const y = Math.random() * 256;
     const h = 14 + Math.random() * 64;
-    const v = 90 + Math.floor(Math.random() * 120);
-    ctx.fillStyle = `rgba(${v}, ${v}, ${v + 8}, 0.22)`;
+    const v = 120 + Math.floor(Math.random() * 120);
+    ctx.fillStyle = `rgba(${v}, ${Math.round(v * 0.9)}, ${Math.round(v * 0.55)}, 0.24)`;
     ctx.fillRect(x, y, 1 + Math.random() * 1.4, h);
   }
   for (let i = 0; i < 450; i++) {
     const x = Math.random() * 256;
     const y = Math.random() * 256;
     const w = 10 + Math.random() * 44;
-    const v = 110 + Math.floor(Math.random() * 110);
-    ctx.fillStyle = `rgba(${v}, ${v}, ${v}, 0.14)`;
+    const v = 140 + Math.floor(Math.random() * 105);
+    ctx.fillStyle = `rgba(${v}, ${Math.round(v * 0.88)}, ${Math.round(v * 0.5)}, 0.16)`;
     ctx.fillRect(x, y, w, 1);
   }
 
@@ -43,7 +43,6 @@ function createWetStoneTexture() {
   ctx.fillStyle = '#484848';
   ctx.fillRect(0, 0, 512, 512);
 
-  // Subtle dark stone grit
   for (let i = 0; i < 5500; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
@@ -55,13 +54,12 @@ function createWetStoneTexture() {
     ctx.fill();
   }
 
-  // Glossy wet puddle patches (darker in roughnessMap = mirror-like)
   for (let i = 0; i < 28; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
     const rx = 24 + Math.random() * 75;
     const grad = ctx.createRadialGradient(x, y, 2, x, y, rx);
-    grad.addColorStop(0, 'rgba(14, 14, 18, 0.72)');
+    grad.addColorStop(0, 'rgba(12, 12, 16, 0.78)');
     grad.addColorStop(0.65, 'rgba(26, 24, 34, 0.35)');
     grad.addColorStop(1, 'rgba(72, 72, 72, 0)');
     ctx.fillStyle = grad;
@@ -114,8 +112,8 @@ function createGodRayTexture() {
   canvas.height = 256;
   const ctx = canvas.getContext('2d');
   const grad = ctx.createLinearGradient(0, 256, 0, 0);
-  grad.addColorStop(0, 'rgba(255, 240, 255, 0.95)');
-  grad.addColorStop(0.32, 'rgba(186, 108, 255, 0.55)');
+  grad.addColorStop(0, 'rgba(255, 240, 196, 0.95)');
+  grad.addColorStop(0.3, 'rgba(214, 142, 255, 0.55)');
   grad.addColorStop(0.75, 'rgba(121, 56, 255, 0.14)');
   grad.addColorStop(1, 'rgba(20, 6, 36, 0)');
 
@@ -138,27 +136,43 @@ function createAnamorphicFlareTexture() {
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, 512, 128);
 
-  // Wide horizontal anamorphic streak
+  // Golden-white anamorphic cinema streak
   const streak = ctx.createLinearGradient(0, 64, 512, 64);
-  streak.addColorStop(0, 'rgba(121, 56, 255, 0)');
-  streak.addColorStop(0.28, 'rgba(180, 118, 255, 0.45)');
-  streak.addColorStop(0.5, 'rgba(255, 250, 255, 1)');
-  streak.addColorStop(0.72, 'rgba(180, 118, 255, 0.45)');
-  streak.addColorStop(1, 'rgba(121, 56, 255, 0)');
+  streak.addColorStop(0, 'rgba(255, 190, 40, 0)');
+  streak.addColorStop(0.24, 'rgba(255, 210, 70, 0.55)');
+  streak.addColorStop(0.5, 'rgba(255, 252, 232, 1)');
+  streak.addColorStop(0.76, 'rgba(255, 210, 70, 0.55)');
+  streak.addColorStop(1, 'rgba(255, 190, 40, 0)');
   ctx.fillStyle = streak;
-  ctx.fillRect(0, 61, 512, 6);
+  ctx.fillRect(0, 60, 512, 8);
 
-  // Soft outer horizontal glow
-  const soft = ctx.createRadialGradient(256, 64, 2, 256, 64, 110);
-  soft.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
-  soft.addColorStop(0.25, 'rgba(216, 152, 255, 0.6)');
-  soft.addColorStop(0.65, 'rgba(121, 56, 255, 0.16)');
+  const soft = ctx.createRadialGradient(256, 64, 2, 256, 64, 114);
+  soft.addColorStop(0, 'rgba(255, 255, 245, 0.98)');
+  soft.addColorStop(0.25, 'rgba(255, 214, 72, 0.68)');
+  soft.addColorStop(0.6, 'rgba(168, 85, 247, 0.22)');
   soft.addColorStop(1, 'rgba(121, 56, 255, 0)');
   ctx.fillStyle = soft;
   ctx.beginPath();
-  ctx.arc(256, 64, 110, 0, Math.PI * 2);
+  ctx.arc(256, 64, 114, 0, Math.PI * 2);
   ctx.fill();
 
+  return new THREE.CanvasTexture(canvas);
+}
+
+function createSparkTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(32, 32, 1, 32, 32, 30);
+  grad.addColorStop(0, 'rgba(255, 255, 240, 1)');
+  grad.addColorStop(0.32, 'rgba(255, 216, 68, 0.92)');
+  grad.addColorStop(0.7, 'rgba(255, 130, 16, 0.35)');
+  grad.addColorStop(1, 'rgba(255, 100, 0, 0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(32, 32, 30, 0, Math.PI * 2);
+  ctx.fill();
   return new THREE.CanvasTexture(canvas);
 }
 
@@ -172,12 +186,19 @@ function easeOutCubic(t) {
   return 1 - Math.pow(1 - x, 3);
 }
 
+function easeInExpo(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return x === 0 ? 0 : Math.pow(2, 10 * x - 10);
+}
+
 function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
   const { camera, size } = useThree();
-  const groupRef = useRef(null);
+  const titleGroupRef = useRef(null);
   const flareRef = useRef(null);
   const coreBurstRef = useRef(null);
+  const shockwaveRef = useRef(null);
   const backLightRef = useRef(null);
+  const sparksRef = useRef(null);
   const smokeRefs = useRef([]);
   const rayRefs = useRef([]);
   const lookAtVec = useMemo(() => new THREE.Vector3(0, 0.45, 0), []);
@@ -189,6 +210,7 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
   const smokeTex = useMemo(() => createSmokeCloudTexture(), []);
   const godRayTex = useMemo(() => createGodRayTexture(), []);
   const flareTex = useMemo(() => createAnamorphicFlareTexture(), []);
+  const sparkTex = useMemo(() => createSparkTexture(), []);
 
   useEffect(() => {
     return () => {
@@ -197,13 +219,13 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
       smokeTex.dispose();
       godRayTex.dispose();
       flareTex.dispose();
+      sparkTex.dispose();
       letters.forEach((l) => l.geometry.dispose());
     };
-  }, [brushedMetalTex, wetStoneTex, smokeTex, godRayTex, flareTex, letters]);
+  }, [brushedMetalTex, wetStoneTex, smokeTex, godRayTex, flareTex, sparkTex, letters]);
 
   const smokeParticles = useMemo(() => {
     const items = [];
-    // Background storm clouds + parting curtain clouds + foreground mist + ground mist
     for (let i = 0; i < 40; i++) {
       const role =
         i < 10 ? 'curtainLeft' : i < 20 ? 'curtainRight' : i < 30 ? 'floorMist' : 'backPlume';
@@ -272,6 +294,24 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
     []
   );
 
+  // Rising & bursting golden ember sparks for Tamil cinema mass title-card energy
+  const sparkCount = 130;
+  const sparkMeta = useMemo(() => {
+    const positions = new Float32Array(sparkCount * 3);
+    const speeds = new Float32Array(sparkCount);
+    const drift = new Float32Array(sparkCount);
+    const phases = new Float32Array(sparkCount);
+    for (let i = 0; i < sparkCount; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * 11.5;
+      positions[i * 3 + 1] = Math.random() * 4.5;
+      positions[i * 3 + 2] = (Math.random() - 0.5) * 3.8;
+      speeds[i] = 0.65 + Math.random() * 1.45;
+      drift[i] = (Math.random() - 0.5) * 0.85;
+      phases[i] = Math.random() * Math.PI * 2;
+    }
+    return { positions, speeds, drift, phases };
+  }, []);
+
   useFrame((state) => {
     const elapsed = prefersReduced
       ? 11.0
@@ -281,67 +321,135 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
     const aspect = Math.max(0.45, size.width / Math.max(1, size.height));
     const wideZ = Math.max(8.6, Math.min(24.0, 12.6 / aspect));
 
-    // Camera choreography matching 00:00 -> 00:15 storyboard
+    // Tamil Cinema Mass Intro Camera + Slam Choreography
+    // 0.0s-1.5s: Storm cloud burst + low silhouette
+    // 1.5s-3.8s: Fast heroic whip-sweep across blazing golden SARVAM letters
+    // 3.8s-4.55s: Rapid pull-back + monolith rises slightly then SLAMS down at 4.55s!
+    // 4.55s-5.2s: Micro camera-shake impact thud + expanding golden shockwave ring
+    // 5.2s-7.4s: Golden-white anamorphic lens flare blazes across SARVAM '27
     let camX = 0;
     let camY = 0.88;
     let camZ = wideZ;
     let lookX = 0;
     let lookY = 0.52;
 
-    if (elapsed < 1.8) {
-      // 00:00 - 00:02: Burst from center mist into angled silhouette
-      const p = easeInOutCubic(elapsed / 1.8);
-      camX = THREE.MathUtils.lerp(-0.4, -3.1, p);
-      camY = THREE.MathUtils.lerp(0.65, 0.28, p);
-      camZ = THREE.MathUtils.lerp(4.4, 3.25, p);
-      lookX = THREE.MathUtils.lerp(-0.2, -1.5, p);
+    if (elapsed < 1.5) {
+      const p = easeInOutCubic(elapsed / 1.5);
+      camX = THREE.MathUtils.lerp(-0.4, -3.2, p);
+      camY = THREE.MathUtils.lerp(0.65, 0.25, p);
+      camZ = THREE.MathUtils.lerp(4.4, 3.15, p);
+      lookX = THREE.MathUtils.lerp(-0.2, -1.65, p);
       lookY = THREE.MathUtils.lerp(0.65, 0.58, p);
-    } else if (elapsed < 4.6) {
-      // 00:03 - 00:04: Dramatic low-angle sweep across SARVAM monoliths
-      const p = easeInOutCubic((elapsed - 1.8) / 2.8);
-      camX = THREE.MathUtils.lerp(-3.1, -0.65, p);
-      camY = THREE.MathUtils.lerp(0.28, 0.36, p);
-      camZ = THREE.MathUtils.lerp(3.25, 3.9, p);
-      lookX = THREE.MathUtils.lerp(-1.5, 0.35, p);
+    } else if (elapsed < 3.8) {
+      const p = easeInOutCubic((elapsed - 1.5) / 2.3);
+      camX = THREE.MathUtils.lerp(-3.2, 0.85, p);
+      camY = THREE.MathUtils.lerp(0.25, 0.42, p);
+      camZ = THREE.MathUtils.lerp(3.15, 3.95, p);
+      lookX = THREE.MathUtils.lerp(-1.65, 0.75, p);
       lookY = THREE.MathUtils.lerp(0.58, 0.62, p);
-    } else if (elapsed < 7.0) {
-      // 00:06: Pull back to full centered monument on wet stage floor
-      const p = easeOutCubic((elapsed - 4.6) / 2.4);
-      camX = THREE.MathUtils.lerp(-0.65, 0, p);
-      camY = THREE.MathUtils.lerp(0.36, 0.88, p);
-      camZ = THREE.MathUtils.lerp(3.9, wideZ, p);
-      lookX = THREE.MathUtils.lerp(0.35, 0, p);
+    } else if (elapsed < 4.55) {
+      const p = easeOutCubic((elapsed - 3.8) / 0.75);
+      camX = THREE.MathUtils.lerp(0.85, 0, p);
+      camY = THREE.MathUtils.lerp(0.42, 0.88, p);
+      camZ = THREE.MathUtils.lerp(3.95, wideZ, p);
+      lookX = THREE.MathUtils.lerp(0.75, 0, p);
       lookY = THREE.MathUtils.lerp(0.62, 0.52, p);
     } else {
-      // 00:08 - 00:15+: Subtle mouse parallax on wide center stage
       const px = pointerRef?.current?.x || 0;
       const py = pointerRef?.current?.y || 0;
-      camX = THREE.MathUtils.lerp(camera.position.x, px * 0.45, 0.04);
-      camY = THREE.MathUtils.lerp(camera.position.y, 0.88 + py * 0.22, 0.04);
-      camZ = THREE.MathUtils.lerp(camera.position.z, wideZ, 0.06);
+      camX = THREE.MathUtils.lerp(camera.position.x, px * 0.45, 0.05);
+      camY = THREE.MathUtils.lerp(camera.position.y, 0.88 + py * 0.22, 0.05);
+      camZ = THREE.MathUtils.lerp(camera.position.z, wideZ, 0.08);
       lookX = 0;
       lookY = 0.52;
+    }
+
+    // Mass Title-Card SLAM onto the stage floor at t = 4.55s
+    const slamStart = 4.15;
+    const slamImpact = 4.55;
+    if (titleGroupRef.current) {
+      if (elapsed >= slamStart && elapsed < slamImpact) {
+        // Hover & zoom forward slightly before the slam
+        const prep = elapsed < 4.35 ? easeOutCubic((elapsed - slamStart) / 0.2) : 1 - easeInExpo((elapsed - 4.35) / 0.2);
+        titleGroupRef.current.position.set(0, prep * 0.42, -0.2 + prep * 0.85);
+        const sc = 1 + prep * 0.14;
+        titleGroupRef.current.scale.set(sc, sc, sc);
+      } else if (elapsed >= slamImpact && elapsed < slamImpact + 0.55) {
+        const dtImpact = elapsed - slamImpact;
+        const bounce = Math.exp(-dtImpact * 9.5) * Math.abs(Math.sin(dtImpact * 22)) * 0.06;
+        titleGroupRef.current.position.set(0, bounce, -0.2);
+        titleGroupRef.current.scale.set(1, 1, 1);
+      } else {
+        titleGroupRef.current.position.set(0, 0, -0.2);
+        titleGroupRef.current.scale.set(1, 1, 1);
+      }
+
+      // Apply micro camera shake right at the slam impact (4.55s -> 5.15s)
+      if (!prefersReduced && elapsed >= slamImpact && elapsed < slamImpact + 0.6) {
+        const dtShake = elapsed - slamImpact;
+        const decay = Math.exp(-dtShake * 7.5);
+        camX += Math.sin(dtShake * 68) * 0.14 * decay;
+        camY += Math.cos(dtShake * 54) * 0.16 * decay;
+        camZ -= Math.sin(dtShake * 45) * 0.18 * decay;
+      }
     }
 
     camera.position.set(camX, camY, camZ);
     lookAtVec.set(lookX, lookY, 0);
     camera.lookAt(lookAtVec);
 
-    // 00:00 -> 00:06: Parting foreground clouds + ambient billowing smoke
-    const curtainPart = easeOutCubic(Math.min(1, elapsed / 5.4));
+    // Expanding Golden-Violet Shockwave Ring on Slam Impact
+    if (shockwaveRef.current) {
+      if (!prefersReduced && elapsed >= slamImpact && elapsed < slamImpact + 1.35) {
+        const sp = (elapsed - slamImpact) / 1.35;
+        const eased = easeOutCubic(sp);
+        const ringScale = 0.5 + eased * 15.5;
+        shockwaveRef.current.scale.set(ringScale, ringScale, 1);
+        shockwaveRef.current.material.opacity = (1 - eased) * 0.85;
+      } else {
+        shockwaveRef.current.material.opacity = 0;
+      }
+    }
+
+    // Rising Golden Embers (surging faster during impact!)
+    if (sparksRef.current && !prefersReduced) {
+      const posAttr = sparksRef.current.geometry.attributes.position;
+      const arr = posAttr.array;
+      const impactBoost =
+        elapsed >= slamImpact && elapsed < slamImpact + 1.2 ? 3.2 : 1.0;
+
+      for (let i = 0; i < sparkCount; i++) {
+        let y = arr[i * 3 + 1] + sparkMeta.speeds[i] * 0.016 * impactBoost;
+        let x =
+          arr[i * 3] +
+          Math.sin(t * 1.4 + sparkMeta.phases[i]) * 0.008 +
+          sparkMeta.drift[i] * 0.006 * impactBoost;
+
+        if (y > 4.6) {
+          y = -0.05;
+          x = (Math.random() - 0.5) * 11.0;
+        }
+        arr[i * 3] = x;
+        arr[i * 3 + 1] = y;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    // Smoke curtains & floor mist
+    const curtainPart = easeOutCubic(Math.min(1, elapsed / 4.4));
     for (let i = 0; i < smokeParticles.length; i++) {
       const mesh = smokeRefs.current[i];
       if (!mesh) continue;
       const p = smokeParticles[i];
-      const driftX = Math.sin(t * p.speed + p.phase) * 0.45;
+      const driftX = Math.sin(t * p.speed + p.phase) * 0.48;
       const driftY = Math.cos(t * p.speed * 0.8 + p.phase) * 0.16;
 
       if (p.role === 'curtainLeft') {
-        mesh.position.set(p.baseX - curtainPart * 3.8 + driftX, p.baseY + driftY, p.baseZ);
-        mesh.material.opacity = p.baseOpacity * (1 - curtainPart * 0.58);
+        mesh.position.set(p.baseX - curtainPart * 4.0 + driftX, p.baseY + driftY, p.baseZ);
+        mesh.material.opacity = p.baseOpacity * (1 - curtainPart * 0.62);
       } else if (p.role === 'curtainRight') {
-        mesh.position.set(p.baseX + curtainPart * 3.8 + driftX, p.baseY + driftY, p.baseZ);
-        mesh.material.opacity = p.baseOpacity * (1 - curtainPart * 0.58);
+        mesh.position.set(p.baseX + curtainPart * 4.0 + driftX, p.baseY + driftY, p.baseZ);
+        mesh.material.opacity = p.baseOpacity * (1 - curtainPart * 0.62);
       } else if (p.role === 'floorMist') {
         mesh.position.set(p.baseX + driftX * 1.4, p.baseY + driftY * 0.35, p.baseZ);
         mesh.material.opacity = p.baseOpacity * (0.45 + 0.55 * curtainPart);
@@ -352,20 +460,31 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
       mesh.rotation.z = p.phase + t * p.rotSpeed;
     }
 
-    // Center volumetric light burst (00:00 -> 00:02 peak, then steady backlight)
+    // Center Volumetric Burst (peaks at launch & slam)
     if (coreBurstRef.current) {
+      const impactFlash =
+        elapsed >= slamImpact && elapsed < slamImpact + 0.9
+          ? Math.sin(((elapsed - slamImpact) / 0.9) * Math.PI) * 0.6
+          : 0;
       const burstPulse =
-        elapsed < 2.2
-          ? 0.95 * easeOutCubic(Math.min(1, elapsed / 0.8))
-          : 0.48 + Math.sin(t * 1.1) * 0.06;
-      coreBurstRef.current.material.opacity = burstPulse;
-      const s = elapsed < 2.0 ? 4.2 + elapsed * 1.8 : 7.8 + Math.sin(t * 0.8) * 0.4;
+        elapsed < 2.0
+          ? 0.92 * easeOutCubic(Math.min(1, elapsed / 0.7))
+          : 0.46 + impactFlash + Math.sin(t * 1.1) * 0.06;
+      coreBurstRef.current.material.opacity = Math.min(1, burstPulse);
+      const s =
+        elapsed < 2.0
+          ? 4.2 + elapsed * 1.8
+          : 7.8 + impactFlash * 3.5 + Math.sin(t * 0.8) * 0.4;
       coreBurstRef.current.scale.set(s, s * 0.75, 1);
     }
 
     if (backLightRef.current) {
+      const impactBoost =
+        elapsed >= slamImpact && elapsed < slamImpact + 0.8
+          ? Math.sin(((elapsed - slamImpact) / 0.8) * Math.PI) * 42
+          : 0;
       backLightRef.current.intensity =
-        elapsed < 2.5 ? 25 + elapsed * 14 : 56 + Math.sin(t * 1.4) * 6;
+        (elapsed < 2.2 ? 28 + elapsed * 14 : 60 + Math.sin(t * 1.4) * 6) + impactBoost;
     }
 
     // God rays shimmer
@@ -373,25 +492,24 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
       const rMesh = rayRefs.current[i];
       if (!rMesh) continue;
       const ray = godRays[i];
-      const reveal = easeOutCubic(Math.min(1, Math.max(0, (elapsed - 0.6) / 3.0)));
-      rMesh.material.opacity = reveal * (0.28 + Math.sin(t * 0.9 + ray.phase) * 0.09);
+      const reveal = easeOutCubic(Math.min(1, Math.max(0, (elapsed - 0.5) / 2.6)));
+      rMesh.material.opacity = reveal * (0.3 + Math.sin(t * 0.9 + ray.phase) * 0.09);
     }
 
-    // 00:08 Anamorphic horizontal lens flare sweep across base of SARVAM '27
+    // Golden-White Anamorphic Horizontal Lens Flare Sweep (5.3s -> 7.6s)
     if (flareRef.current) {
-      if (elapsed >= 6.8 && elapsed <= 9.2) {
-        const fp = (elapsed - 6.8) / 2.4;
+      if (elapsed >= 5.3 && elapsed <= 7.6) {
+        const fp = (elapsed - 5.3) / 2.3;
         const eased = easeInOutCubic(fp);
-        const sweepX = THREE.MathUtils.lerp(-4.2, 1.55, eased);
+        const sweepX = THREE.MathUtils.lerp(-4.3, 1.65, eased);
         const bell = Math.sin(fp * Math.PI);
-        flareRef.current.position.set(sweepX, 0.06, 0.58);
-        flareRef.current.scale.set(5.8 + bell * 4.5, 1.15 + bell * 0.65, 1);
-        flareRef.current.material.opacity = 0.15 + bell * 0.85;
-      } else if (elapsed > 9.2) {
-        // Gentle lingering pinpoint glint at '27 base
-        const pulse = 0.2 + Math.sin(t * 1.6) * 0.08;
-        flareRef.current.position.set(1.55, 0.06, 0.58);
-        flareRef.current.scale.set(3.2, 0.72, 1);
+        flareRef.current.position.set(sweepX, 0.07, 0.58);
+        flareRef.current.scale.set(6.4 + bell * 4.8, 1.2 + bell * 0.65, 1);
+        flareRef.current.material.opacity = 0.2 + bell * 0.8;
+      } else if (elapsed > 7.6) {
+        const pulse = 0.24 + Math.sin(t * 1.6) * 0.08;
+        flareRef.current.position.set(1.65, 0.07, 0.58);
+        flareRef.current.scale.set(3.4, 0.75, 1);
         flareRef.current.material.opacity = pulse;
       } else {
         flareRef.current.material.opacity = 0;
@@ -400,30 +518,47 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
   });
 
   return (
-    <group ref={groupRef}>
-      {/* Lighting for Brushed Metallic Monolith + Purple Backlight */}
-      <ambientLight intensity={0.4} color="#281642" />
-      <directionalLight position={[3, 6, 5]} intensity={1.8} color="#EDE9FE" />
-      <directionalLight position={[-5, 3, 4]} intensity={1.1} color="#C084FC" />
+    <group>
+      {/* Golden Key + Warm Rim + Royal Violet Backlight */}
+      <ambientLight intensity={0.48} color="#3B2354" />
+      <directionalLight position={[3, 6, 5]} intensity={2.6} color="#FFF3B0" />
+      <directionalLight position={[-5, 3, 4]} intensity={1.9} color="#FFD23F" />
+      <directionalLight position={[0, 1.5, 6]} intensity={1.3} color="#FFE57F" />
       <pointLight
         ref={backLightRef}
         position={[0, 1.4, -1.4]}
-        intensity={55}
+        intensity={60}
         color="#A855F7"
-        distance={14}
+        distance={15}
       />
-      <pointLight position={[0, -0.2, 2.2]} intensity={14} color="#DDD6FE" distance={8} />
+      <pointLight position={[0, -0.1, 2.5]} intensity={18} color="#FFD24C" distance={9} />
 
       {/* Wet Reflective Stage Floor */}
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.02, 0]}>
         <planeGeometry args={[36, 26]} />
         <meshStandardMaterial
           color="#171122"
-          metalness={0.72}
-          roughness={0.42}
+          metalness={0.74}
+          roughness={0.4}
           roughnessMap={wetStoneTex}
           bumpMap={wetStoneTex}
           bumpScale={0.015}
+        />
+      </mesh>
+
+      {/* Expanding Mass Impact Shockwave Ring */}
+      <mesh
+        ref={shockwaveRef}
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, 0.01, -0.2]}
+      >
+        <ringGeometry args={[0.78, 0.94, 64]} />
+        <meshBasicMaterial
+          color="#FFD84D"
+          transparent
+          opacity={0}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
         />
       </mesh>
 
@@ -432,15 +567,15 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
           map={smokeTex}
-          color="#E9D5FF"
+          color="#FDE68A"
           transparent
-          opacity={0.6}
+          opacity={0.62}
           blending={THREE.AdditiveBlending}
           depthWrite={false}
         />
       </mesh>
 
-      {/* Radial Purple God-Rays Behind SARVAM '27 */}
+      {/* Radial Purple & Gold God-Rays Behind SARVAM '27 */}
       {godRays.map((ray, idx) => (
         <mesh
           key={idx}
@@ -453,33 +588,33 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
           <planeGeometry args={[ray.width, ray.height]} />
           <meshBasicMaterial
             map={godRayTex}
-            color="#C084FC"
+            color={idx % 2 === 0 ? '#C084FC' : '#FCD34D'}
             transparent
-            opacity={0.3}
+            opacity={0.28}
             blending={THREE.AdditiveBlending}
             depthWrite={false}
           />
         </mesh>
       ))}
 
-      {/* Monumental 3D Brushed-Metallic SARVAM '27 Letters */}
-      <group position={[0, 0, -0.2]}>
+      {/* Monumental 3D Golden-Yellow Metallic SARVAM '27 Letters */}
+      <group ref={titleGroupRef} position={[0, 0, -0.2]}>
         {letters.map((item, idx) => (
           <mesh key={`${item.char}-${idx}`} geometry={item.geometry} position={[item.xOffset, 0, 0]}>
             <meshStandardMaterial
-              color="#9B97A9"
-              metalness={0.92}
-              roughness={0.32}
+              color="#FFD53D"
+              metalness={0.88}
+              roughness={0.24}
               roughnessMap={brushedMetalTex}
               bumpMap={brushedMetalTex}
-              bumpScale={0.018}
-              emissive="#1C0C33"
-              emissiveIntensity={0.22}
+              bumpScale={0.016}
+              emissive="#8A5200"
+              emissiveIntensity={0.44}
             />
           </mesh>
         ))}
 
-        {/* Subtle Mirrored Floor Reflection Ghost of SARVAM '27 */}
+        {/* Warm Golden Mirrored Floor Reflection Ghost of SARVAM '27 */}
         <group scale={[1, -0.68, 1]} position={[0, -0.04, 0]}>
           {letters.map((item, idx) => (
             <mesh
@@ -488,9 +623,9 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
               position={[item.xOffset, 0, 0]}
             >
               <meshBasicMaterial
-                color="#7E48C2"
+                color="#E5A91A"
                 transparent
-                opacity={0.14}
+                opacity={0.2}
                 depthWrite={false}
               />
             </mesh>
@@ -498,8 +633,30 @@ function CinematicTrailerScene({ pointerRef, startTimeMs, prefersReduced }) {
         </group>
       </group>
 
-      {/* Anamorphic Horizontal Lens Flare Sweep (00:08) */}
-      <mesh ref={flareRef} position={[0, 0.06, 0.58]}>
+      {/* Rising Golden Spark Embers */}
+      <points ref={sparksRef}>
+        <bufferGeometry>
+          <bufferAttribute
+            attach="attributes-position"
+            count={sparkCount}
+            array={sparkMeta.positions}
+            itemSize={3}
+          />
+        </bufferGeometry>
+        <pointsMaterial
+          size={0.14}
+          map={sparkTex}
+          color="#FFE066"
+          transparent
+          opacity={0.92}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+          sizeAttenuation
+        />
+      </points>
+
+      {/* Golden-White Anamorphic Horizontal Lens Flare Sweep */}
+      <mesh ref={flareRef} position={[0, 0.07, 0.58]}>
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
           map={flareTex}

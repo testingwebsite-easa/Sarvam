@@ -24,8 +24,9 @@ function FallbackSmokeStage({ prefersReduced }) {
         className="font-display relative z-10 bg-clip-text px-4 text-center text-[clamp(3.15rem,10.5vw,7.25rem)] leading-[0.98] font-extrabold tracking-[-0.02em] text-transparent uppercase select-none"
         style={{
           backgroundImage:
-            'linear-gradient(180deg, #ECE7F6 0%, #B3ADC2 36%, #6B637A 62%, #D4CDE2 84%, #574F66 100%)',
-          filter: 'drop-shadow(0 12px 26px rgba(0, 0, 0, 0.85))',
+            'linear-gradient(180deg, #FFF9C4 0%, #FFE047 26%, #E6A100 54%, #FFF18A 74%, #B57300 100%)',
+          filter:
+            'drop-shadow(0 12px 26px rgba(0, 0, 0, 0.85)) drop-shadow(0 0 36px rgba(255, 210, 63, 0.28))',
         }}
       >
         SARVAM &apos;27
@@ -50,7 +51,7 @@ export default function CulturalChaosHero() {
     }
     const timer = setTimeout(() => {
       setHudVisible(true);
-    }, 4800);
+    }, 5000);
     return () => clearTimeout(timer);
   }, [introStartMs, prefersReduced]);
 
@@ -88,7 +89,7 @@ export default function CulturalChaosHero() {
         Engineering and Technology (Autonomous), Navakkarai, Coimbatore, Tamil Nadu.
       </h1>
 
-      {/* Fullscreen 3D Volumetric Trailer Stage */}
+      {/* Fullscreen 3D Volumetric Tamil Cinema Mass Title Stage */}
       <div className="absolute inset-0 z-0">
         <ErrorBoundary fallback={<FallbackSmokeStage prefersReduced={Boolean(prefersReduced)} />}>
           <Suspense fallback={<FallbackSmokeStage prefersReduced={Boolean(prefersReduced)} />}>
@@ -111,28 +112,48 @@ export default function CulturalChaosHero() {
         />
       </div>
 
-      {/* Top Institutional Presenter Eyebrow (Aligned Above 3D SARVAM '27 Monolith) */}
+      {/* Widescreen Cinema Letterbox Bars During Mass Intro Reveal */}
+      {!prefersReduced && (
+        <>
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-0 right-0 left-0 z-20 h-12 bg-black transition-transform duration-700 ease-out sm:h-16 ${
+              hudVisible ? '-translate-y-full' : 'translate-y-0'
+            }`}
+          />
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute right-0 bottom-0 left-0 z-20 h-12 bg-black transition-transform duration-700 ease-out sm:h-16 ${
+              hudVisible ? 'translate-y-full' : 'translate-y-0'
+            }`}
+          />
+        </>
+      )}
+
+      {/* Top Institutional Presenter Eyebrow (Aligned Above Golden 3D SARVAM '27 Monolith) */}
       <div
-        className={`relative z-10 mx-auto mt-10 px-4 text-center transition-all duration-1000 sm:mt-14 ${
-          hudVisible ? 'translate-y-0 opacity-100' : '-translate-y-3 opacity-0'
+        className={`relative z-10 mx-auto mt-10 px-4 text-center transition-all duration-700 sm:mt-14 ${
+          hudVisible ? 'translate-y-0 scale-100 opacity-100' : '-translate-y-3 scale-95 opacity-0'
         }`}
       >
-        <p className="font-sans text-[10px] font-semibold tracking-[0.28em] text-[#E4D7F5]/85 uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] sm:text-xs">
+        <p className="font-sans text-[10px] font-semibold tracking-[0.28em] text-[#FDE68A]/90 uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] sm:text-xs">
           EASA COLLEGE OF ENGINEERING AND TECHNOLOGY (AUTONOMOUS) PRESENTS
         </p>
       </div>
 
-      {/* Middle Spacer Leaving Center Stage Clear for the 3D SARVAM '27 Monolith */}
+      {/* Middle Spacer Leaving Center Stage Clear for the Golden 3D SARVAM '27 Monolith */}
       <div className="min-h-[34vh] sm:min-h-[40vh]" aria-hidden="true" />
 
       {/* Lower Tagline, Dual Pill CTAs & Bottom Scroll Indicator */}
       <div className="relative z-10 mx-auto flex w-full max-w-[1120px] flex-col items-center px-4 text-center sm:px-8">
         <div
-          className={`flex flex-col items-center transition-all duration-1000 ${
-            hudVisible ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-4 opacity-0'
+          className={`flex flex-col items-center transition-all duration-700 ${
+            hudVisible
+              ? 'translate-y-0 scale-100 opacity-100'
+              : 'pointer-events-none translate-y-5 scale-95 opacity-0'
           }`}
         >
-          <p className="text-sm font-medium tracking-[0.3em] text-[#F5EEFC] uppercase drop-shadow-[0_4px_14px_rgba(0,0,0,0.9)] sm:text-lg">
+          <p className="text-sm font-semibold tracking-[0.32em] text-[#FFF4CC] uppercase drop-shadow-[0_4px_14px_rgba(0,0,0,0.9)] sm:text-lg">
             THE STAGE IS OURS.
           </p>
 
@@ -141,7 +162,7 @@ export default function CulturalChaosHero() {
               as={Link}
               to="/registration"
               data-cursor="JOIN"
-              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full bg-white px-7 py-3 text-xs font-bold tracking-wide text-[#0B0414] shadow-[0_10px_30px_rgba(255,255,255,0.2)] transition-all hover:bg-[#F3E8FF] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B4FE] sm:text-sm"
+              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full bg-[#FFD53D] px-7 py-3 text-xs font-extrabold tracking-wide text-[#0B0414] shadow-[0_10px_30px_rgba(255,213,61,0.32)] transition-all hover:bg-[#FFF08A] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFD53D] sm:text-sm"
             >
               <span>Register Now</span>
               <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
@@ -151,15 +172,15 @@ export default function CulturalChaosHero() {
               as={Link}
               to="/events"
               data-cursor="EXPLORE"
-              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full border border-white/25 bg-white/10 px-7 py-3 text-xs font-semibold tracking-wide text-white/95 backdrop-blur-md transition-all hover:border-white/40 hover:bg-white/16 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B4FE] sm:text-sm"
+              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full border border-white/25 bg-white/10 px-7 py-3 text-xs font-semibold tracking-wide text-white/95 backdrop-blur-md transition-all hover:border-[#FFD53D]/60 hover:bg-white/16 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFD53D] sm:text-sm"
             >
-              <Compass className="h-4 w-4 text-[#D8B4FE]" />
+              <Compass className="h-4 w-4 text-[#FFD53D]" />
               <span>Explore Events</span>
             </MagneticButton>
           </div>
         </div>
 
-        {/* Bottom Scroll Cue + Skip/Replay Intro Control */}
+        {/* Bottom Scroll Cue */}
         <div className="mt-7 flex w-full items-end justify-center">
           <div
             className={`flex flex-col items-center gap-2 transition-opacity duration-700 ${
@@ -179,12 +200,12 @@ export default function CulturalChaosHero() {
 
       {/* Subtle Corner Intro Control (Skip during intro / Replay after) */}
       {!prefersReduced && (
-        <div className="absolute right-4 bottom-5 z-20 sm:right-8">
+        <div className="absolute right-4 bottom-5 z-30 sm:right-8">
           {!hudVisible ? (
             <button
               type="button"
               onClick={handleSkipIntro}
-              className="rounded-full border border-white/20 bg-black/45 px-3.5 py-1.5 font-mono-tech text-[10px] tracking-widest text-white/80 uppercase backdrop-blur-md transition-colors hover:border-white/45 hover:text-white"
+              className="rounded-full border border-[#FFD53D]/40 bg-black/55 px-3.5 py-1.5 font-mono-tech text-[10px] tracking-widest text-[#FFE066] uppercase backdrop-blur-md transition-colors hover:border-[#FFD53D] hover:text-white"
             >
               Skip Intro →
             </button>
@@ -192,7 +213,7 @@ export default function CulturalChaosHero() {
             <button
               type="button"
               onClick={handleReplayIntro}
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/35 px-3 py-1.5 font-mono-tech text-[10px] tracking-widest text-white/65 uppercase backdrop-blur-md transition-colors hover:border-white/35 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/35 px-3 py-1.5 font-mono-tech text-[10px] tracking-widest text-white/65 uppercase backdrop-blur-md transition-colors hover:border-[#FFD53D]/50 hover:text-[#FFE066]"
             >
               <RotateCcw className="h-3 w-3" />
               <span>Replay Intro</span>
