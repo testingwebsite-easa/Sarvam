@@ -227,7 +227,7 @@ export default function CulturalChaosHero() {
       {/* Center Cinema Title Stage (Shakes on Impact) */}
       <div
         ref={stageShakeRef}
-        className="relative z-10 mx-auto flex w-full max-w-[1160px] flex-col items-center px-4 text-center sm:px-8"
+        className="relative z-10 mx-auto flex w-full max-w-[1360px] flex-col items-center px-3 text-center sm:px-8"
       >
         <p
           className={`font-sans text-[10px] font-semibold tracking-[0.28em] text-[#FDE68A]/90 uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] transition-all duration-700 sm:text-xs ${
@@ -247,7 +247,7 @@ export default function CulturalChaosHero() {
           />
 
           <h1
-            className="font-display relative z-10 text-[clamp(3.15rem,10.5vw,7.4rem)] leading-[0.96] font-extrabold tracking-[-0.02em] uppercase select-none"
+            className="font-display relative z-10 whitespace-nowrap text-[clamp(2rem,8vw,6.2rem)] leading-[0.96] font-extrabold tracking-[-0.02em] uppercase select-none"
             style={{
               filter: 'drop-shadow(0 0 38px rgba(255, 200, 40, 0.34))',
             }}
@@ -275,7 +275,7 @@ export default function CulturalChaosHero() {
           {/* Wet Stage Floor Mirrored Golden Reflection */}
           <div
             aria-hidden="true"
-            className={`font-display pointer-events-none -mt-2 origin-top scale-y-[-0.58] text-[clamp(3.15rem,10.5vw,7.4rem)] leading-[0.96] font-extrabold tracking-[-0.02em] uppercase opacity-35 blur-[1.2px] select-none transition-opacity duration-700 ${
+            className={`font-display pointer-events-none -mt-2 origin-top scale-y-[-0.58] whitespace-nowrap text-[clamp(2rem,8vw,6.2rem)] leading-[0.96] font-extrabold tracking-[-0.02em] uppercase opacity-35 blur-[1.2px] select-none transition-opacity duration-700 ${
               hudVisible ? 'opacity-35' : 'opacity-20'
             }`}
             style={{
