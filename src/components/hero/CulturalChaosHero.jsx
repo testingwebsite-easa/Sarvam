@@ -1,157 +1,205 @@
-import { useEffect, useRef } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import gsap from 'gsap';
-import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { useReducedMotion } from 'framer-motion';
-import { ArrowUpRight, Compass } from 'lucide-react';
+import { ArrowUpRight, Compass, RotateCcw } from 'lucide-react';
+import ErrorBoundary from '../common/ErrorBoundary';
 import MagneticButton from '../common/MagneticButton';
 import AnimatedSmokeStageCanvas from './AnimatedSmokeStageCanvas';
 
-gsap.registerPlugin(ScrollTrigger);
+const HeroStageCanvas = React.lazy(() => import('../three/HeroStageCanvas'));
+
+function FallbackSmokeStage({ prefersReduced }) {
+  return (
+    <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#06020C]">
+      <div
+        className="absolute inset-0"
+        style={{
+          background:
+            'radial-gradient(ellipse 85% 65% at 50% 62%, rgba(92, 30, 148, 0.58) 0%, rgba(44, 12, 74, 0.72) 48%, rgba(8, 2, 16, 0.98) 100%)',
+        }}
+      />
+      <AnimatedSmokeStageCanvas prefersReduced={prefersReduced} />
+      <p
+        aria-hidden="true"
+        className="font-display relative z-10 bg-clip-text px-4 text-center text-[clamp(3.15rem,10.5vw,7.25rem)] leading-[0.98] font-extrabold tracking-[-0.02em] text-transparent uppercase select-none"
+        style={{
+          backgroundImage:
+            'linear-gradient(180deg, #ECE7F6 0%, #B3ADC2 36%, #6B637A 62%, #D4CDE2 84%, #574F66 100%)',
+          filter: 'drop-shadow(0 12px 26px rgba(0, 0, 0, 0.85))',
+        }}
+      >
+        SARVAM &apos;27
+      </p>
+    </div>
+  );
+}
 
 export default function CulturalChaosHero() {
   const prefersReduced = useReducedMotion();
   const sectionRef = useRef(null);
-  const titleWrapRef = useRef(null);
+  const pointerRef = useRef({ x: 0, y: 0 });
+  const [introStartMs, setIntroStartMs] = useState(() =>
+    prefersReduced ? performance.now() - 12000 : performance.now()
+  );
+  const [hudVisible, setHudVisible] = useState(() => Boolean(prefersReduced));
 
   useEffect(() => {
-    if (prefersReduced || !sectionRef.current) return undefined;
+    if (prefersReduced) {
+      setHudVisible(true);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setHudVisible(true);
+    }, 4800);
+    return () => clearTimeout(timer);
+  }, [introStartMs, prefersReduced]);
 
-    const ctx = gsap.context(() => {
-      const tl = gsap.timeline({ defaults: { ease: 'power3.out' } });
+  useEffect(() => {
+    if (prefersReduced) return undefined;
+    const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (!finePointer) return undefined;
 
-      tl.fromTo(
-        '.hero-stage-reveal',
-        { y: 20, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.75, stagger: 0.1 }
-      );
-
-      gsap.to(titleWrapRef.current, {
-        yPercent: -10,
-        ease: 'none',
-        scrollTrigger: {
-          trigger: sectionRef.current,
-          start: 'top top',
-          end: 'bottom top',
-          scrub: 0.5,
-        },
-      });
-    }, sectionRef);
-
-    return () => ctx.revert();
+    const onMove = (e) => {
+      pointerRef.current.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointerRef.current.y = -((e.clientY / window.innerHeight) * 2 - 1);
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    return () => window.removeEventListener('pointermove', onMove);
   }, [prefersReduced]);
+
+  const handleSkipIntro = () => {
+    setIntroStartMs(performance.now() - 11000);
+    setHudVisible(true);
+  };
+
+  const handleReplayIntro = () => {
+    setHudVisible(false);
+    setIntroStartMs(performance.now());
+  };
 
   return (
     <section
       ref={sectionRef}
       aria-label="SARVAM '27 Hero"
-      className="relative z-10 flex min-h-screen flex-col justify-between overflow-hidden bg-[#080210] pt-28 pb-6 sm:pt-32 sm:pb-8"
+      className="relative z-10 flex min-h-screen flex-col justify-between overflow-hidden bg-[#05020A] pt-24 pb-6 sm:pt-28 sm:pb-8"
     >
-      {/* Atmospheric Deep Violet Stage Backdrop + Animated Smoke Plumes */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
-      >
-        {/* Base Royal-Violet Radial Gradient */}
+      <h1 className="sr-only">
+        SARVAM &apos;27 — THE STAGE IS OURS. Intercollegiate Cultural Festival at EASA College of
+        Engineering and Technology (Autonomous), Navakkarai, Coimbatore, Tamil Nadu.
+      </h1>
+
+      {/* Fullscreen 3D Volumetric Trailer Stage */}
+      <div className="absolute inset-0 z-0">
+        <ErrorBoundary fallback={<FallbackSmokeStage prefersReduced={Boolean(prefersReduced)} />}>
+          <Suspense fallback={<FallbackSmokeStage prefersReduced={Boolean(prefersReduced)} />}>
+            <HeroStageCanvas
+              pointerRef={pointerRef}
+              startTimeMs={introStartMs}
+              prefersReduced={Boolean(prefersReduced)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+
+        {/* Subtle Edge Vignette for Text & Nav Contrast */}
         <div
-          className="absolute inset-0"
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
           style={{
             background:
-              'radial-gradient(ellipse 85% 65% at 50% 62%, rgba(92, 30, 148, 0.58) 0%, rgba(44, 12, 74, 0.72) 48%, rgba(8, 2, 16, 0.98) 100%)',
+              'linear-gradient(180deg, rgba(5, 2, 10, 0.65) 0%, transparent 24%, transparent 72%, rgba(5, 2, 10, 0.85) 100%)',
           }}
         />
-
-        {/* Soft Center Stage Spotlight Haze Behind Title */}
-        <div
-          className="absolute inset-0"
-          style={{
-            background:
-              'radial-gradient(ellipse 52% 38% at 50% 50%, rgba(168, 92, 232, 0.24) 0%, transparent 72%)',
-          }}
-        />
-
-        {/* Billowing Translucent Violet Stage Smoke */}
-        <AnimatedSmokeStageCanvas prefersReduced={Boolean(prefersReduced)} />
-
-        {/* Subtle Top/Edge Vignette for Crisp Contrast */}
-        <div
-          className="absolute inset-0"
-          style={{
-            background:
-              'linear-gradient(180deg, rgba(6, 2, 12, 0.72) 0%, transparent 26%, transparent 78%, rgba(8, 3, 14, 0.85) 100%)',
-          }}
-        />
-
-        <div className="noise-grain absolute inset-0" />
       </div>
 
-      {/* Top Spacer to Balance Center Stage */}
-      <div className="h-4 sm:h-6" aria-hidden="true" />
-
-      {/* Centered Monumental Stage Typography & Pill CTAs */}
+      {/* Top Institutional Presenter Eyebrow (Aligned Above 3D SARVAM '27 Monolith) */}
       <div
-        ref={titleWrapRef}
-        className="relative z-10 mx-auto flex w-full max-w-[1120px] flex-col items-center px-4 text-center sm:px-8"
+        className={`relative z-10 mx-auto mt-10 px-4 text-center transition-all duration-1000 sm:mt-14 ${
+          hudVisible ? 'translate-y-0 opacity-100' : '-translate-y-3 opacity-0'
+        }`}
       >
-        <p className="hero-stage-reveal font-sans text-[10px] font-semibold tracking-[0.28em] text-[#E4D7F5]/85 uppercase sm:text-xs">
+        <p className="font-sans text-[10px] font-semibold tracking-[0.28em] text-[#E4D7F5]/85 uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] sm:text-xs">
           EASA COLLEGE OF ENGINEERING AND TECHNOLOGY (AUTONOMOUS) PRESENTS
         </p>
+      </div>
 
-        <h1
-          className="hero-stage-reveal font-display mt-3 bg-clip-text text-[clamp(3.15rem,10.5vw,7.25rem)] leading-[0.98] font-extrabold tracking-[-0.02em] text-transparent uppercase select-none"
-          style={{
-            backgroundImage:
-              'linear-gradient(180deg, #FFF8D2 0%, #FFE07A 26%, #E2A230 52%, #FFF0A8 72%, #BA7812 100%)',
-            filter:
-              'drop-shadow(0 12px 26px rgba(0, 0, 0, 0.78)) drop-shadow(0 0 36px rgba(242, 194, 78, 0.22))',
-          }}
+      {/* Middle Spacer Leaving Center Stage Clear for the 3D SARVAM '27 Monolith */}
+      <div className="min-h-[34vh] sm:min-h-[40vh]" aria-hidden="true" />
+
+      {/* Lower Tagline, Dual Pill CTAs & Bottom Scroll Indicator */}
+      <div className="relative z-10 mx-auto flex w-full max-w-[1120px] flex-col items-center px-4 text-center sm:px-8">
+        <div
+          className={`flex flex-col items-center transition-all duration-1000 ${
+            hudVisible ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-4 opacity-0'
+          }`}
         >
-          SARVAM &apos;27
-          <span className="sr-only">
-            {' '}
-            — Intercollegiate Cultural Festival at EASA College of Engineering and Technology
-            (Autonomous), Navakkarai, Coimbatore, Tamil Nadu
-          </span>
-        </h1>
+          <p className="text-sm font-medium tracking-[0.3em] text-[#F5EEFC] uppercase drop-shadow-[0_4px_14px_rgba(0,0,0,0.9)] sm:text-lg">
+            THE STAGE IS OURS.
+          </p>
 
-        <p className="hero-stage-reveal mt-3 text-sm font-medium tracking-[0.3em] text-[#F5EEFC] uppercase sm:text-lg">
-          THE STAGE IS OURS.
-        </p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3.5 sm:gap-4">
+            <MagneticButton
+              as={Link}
+              to="/registration"
+              data-cursor="JOIN"
+              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full bg-white px-7 py-3 text-xs font-bold tracking-wide text-[#0B0414] shadow-[0_10px_30px_rgba(255,255,255,0.2)] transition-all hover:bg-[#F3E8FF] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B4FE] sm:text-sm"
+            >
+              <span>Register Now</span>
+              <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            </MagneticButton>
 
-        {/* Centered Dual Rounded-Full Pill CTAs */}
-        <div className="hero-stage-reveal mt-8 flex flex-wrap items-center justify-center gap-3.5 sm:gap-4">
-          <MagneticButton
-            as={Link}
-            to="/registration"
-            data-cursor="JOIN"
-            className="group inline-flex min-h-[48px] items-center gap-2 rounded-full bg-white px-7 py-3 text-xs font-bold tracking-wide text-[#0B0414] shadow-[0_10px_30px_rgba(255,255,255,0.2)] transition-all hover:bg-[#F3E8FF] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE07A] sm:text-sm"
+            <MagneticButton
+              as={Link}
+              to="/events"
+              data-cursor="EXPLORE"
+              className="group inline-flex min-h-[48px] items-center gap-2 rounded-full border border-white/25 bg-white/10 px-7 py-3 text-xs font-semibold tracking-wide text-white/95 backdrop-blur-md transition-all hover:border-white/40 hover:bg-white/16 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D8B4FE] sm:text-sm"
+            >
+              <Compass className="h-4 w-4 text-[#D8B4FE]" />
+              <span>Explore Events</span>
+            </MagneticButton>
+          </div>
+        </div>
+
+        {/* Bottom Scroll Cue + Skip/Replay Intro Control */}
+        <div className="mt-7 flex w-full items-end justify-center">
+          <div
+            className={`flex flex-col items-center gap-2 transition-opacity duration-700 ${
+              hudVisible ? 'opacity-100' : 'opacity-0'
+            }`}
           >
-            <span>Register Now</span>
-            <ArrowUpRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
-          </MagneticButton>
-
-          <MagneticButton
-            as={Link}
-            to="/events"
-            data-cursor="EXPLORE"
-            className="group inline-flex min-h-[48px] items-center gap-2 rounded-full border border-white/20 bg-white/8 px-7 py-3 text-xs font-semibold tracking-wide text-white/95 backdrop-blur-md transition-all hover:border-white/35 hover:bg-white/14 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFE07A] sm:text-sm"
-          >
-            <Compass className="h-4 w-4 text-[#D8B4FE]" />
-            <span>Explore Events</span>
-          </MagneticButton>
+            <span className="font-mono-tech text-[10px] tracking-[0.34em] text-white/60 uppercase">
+              SCROLL
+            </span>
+            <span
+              aria-hidden="true"
+              className="h-6 w-px bg-gradient-to-b from-white/55 to-transparent"
+            />
+          </div>
         </div>
       </div>
 
-      {/* Centered Bottom Scroll Cue */}
-      <div className="hero-stage-reveal relative z-10 flex flex-col items-center gap-2 pt-4">
-        <span className="font-mono-tech text-[10px] tracking-[0.34em] text-white/60 uppercase">
-          SCROLL
-        </span>
-        <span
-          aria-hidden="true"
-          className="h-6 w-px bg-gradient-to-b from-white/55 to-transparent"
-        />
-      </div>
+      {/* Subtle Corner Intro Control (Skip during intro / Replay after) */}
+      {!prefersReduced && (
+        <div className="absolute right-4 bottom-5 z-20 sm:right-8">
+          {!hudVisible ? (
+            <button
+              type="button"
+              onClick={handleSkipIntro}
+              className="rounded-full border border-white/20 bg-black/45 px-3.5 py-1.5 font-mono-tech text-[10px] tracking-widest text-white/80 uppercase backdrop-blur-md transition-colors hover:border-white/45 hover:text-white"
+            >
+              Skip Intro →
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleReplayIntro}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/35 px-3 py-1.5 font-mono-tech text-[10px] tracking-widest text-white/65 uppercase backdrop-blur-md transition-colors hover:border-white/35 hover:text-white"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Replay Intro</span>
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }
