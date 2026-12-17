@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createClient } from '@supabase/supabase-js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isVercel = Boolean(process.env.VERCEL);
@@ -15,263 +16,67 @@ if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-const tursoUrl = String(process.env.TURSO_DATABASE_URL || '').trim();
-const tursoAuthToken = String(process.env.TURSO_AUTH_TOKEN || '').trim();
-const dbPath = process.env.SARVAM_DB_PATH || path.join(dataDir, 'sarvam27.sqlite');
+const supabaseUrl = String(process.env.SUPABASE_URL || '').trim();
+const supabaseKey = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+).trim();
+const testStoreFile = String(process.env.SARVAM_TEST_STORE_FILE || '').trim();
 
-let driverType = 'node:sqlite';
-let persistentDb = !isVercel;
-let sqliteDb = null;
-let libsqlClient = null;
-let initPromise = null;
+const useTestStore = Boolean(testStoreFile);
+const supabase =
+  !useTestStore && supabaseUrl && supabaseKey
+    ? createClient(supabaseUrl, supabaseKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
 
-async function createDbAdapter() {
-  if (tursoUrl) {
-    const { createClient } = await import('@libsql/client');
-    libsqlClient = createClient({
-      url: tursoUrl,
-      ...(tursoAuthToken ? { authToken: tursoAuthToken } : {}),
-    });
-    driverType = 'turso';
-    persistentDb = true;
-    return;
-  }
-
-  try {
-    const { DatabaseSync } = await import('node:sqlite');
-    sqliteDb = new DatabaseSync(dbPath);
-    driverType = 'node:sqlite';
-    persistentDb = !isVercel;
-  } catch {
-    const { createClient } = await import('@libsql/client');
-    libsqlClient = createClient({
-      url: `file:${dbPath}`,
-    });
-    driverType = isVercel ? 'libsql-tmp' : 'libsql-file';
-    persistentDb = !isVercel;
-  }
+if (!useTestStore && !supabase) {
+  console.warn(
+    '[SARVAM-DB] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY. Set them in .env or Vercel Environment Variables and run supabase/schema.sql.'
+  );
 }
 
-async function execStatements(sqlBatch) {
-  if (sqliteDb) {
-    sqliteDb.exec(sqlBatch);
-    return;
-  }
-  const statements = sqlBatch
-    .split(/;\s*(?:\r?\n|$)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const sql of statements) {
-    await libsqlClient.execute(sql);
-  }
-}
+// ---------- Isolated JSON Test Store (only used by server/security-check.js) ----------
 
-async function queryOne(sql, args = []) {
-  if (sqliteDb) {
-    return sqliteDb.prepare(sql).get(...args);
-  }
-  const res = await libsqlClient.execute({ sql, args });
-  return res.rows[0] || undefined;
-}
-
-async function queryAll(sql, args = []) {
-  if (sqliteDb) {
-    return sqliteDb.prepare(sql).all(...args);
-  }
-  const res = await libsqlClient.execute({ sql, args });
-  return res.rows;
-}
-
-async function executeSql(sql, args = []) {
-  if (sqliteDb) {
-    const info = sqliteDb.prepare(sql).run(...args);
-    return { changes: Number(info?.changes || 0) };
-  }
-  const res = await libsqlClient.execute({ sql, args });
-  return { changes: Number(res.rowsAffected || 0) };
-}
-
-async function runInTransaction(fn) {
-  if (sqliteDb) {
-    sqliteDb.exec('BEGIN IMMEDIATE');
-    try {
-      const tx = {
-        get: (sql, args = []) => Promise.resolve(sqliteDb.prepare(sql).get(...args)),
-        all: (sql, args = []) => Promise.resolve(sqliteDb.prepare(sql).all(...args)),
-        run: (sql, args = []) => {
-          const info = sqliteDb.prepare(sql).run(...args);
-          return Promise.resolve({ changes: Number(info?.changes || 0) });
-        },
-      };
-      const out = await fn(tx);
-      sqliteDb.exec('COMMIT');
-      return out;
-    } catch (err) {
-      try {
-        sqliteDb.exec('ROLLBACK');
-      } catch {}
-      throw err;
-    }
-  }
-
-  const txClient = await libsqlClient.transaction('write');
-  try {
-    const tx = {
-      get: async (sql, args = []) => {
-        const res = await txClient.execute({ sql, args });
-        return res.rows[0] || undefined;
-      },
-      all: async (sql, args = []) => {
-        const res = await txClient.execute({ sql, args });
-        return res.rows;
-      },
-      run: async (sql, args = []) => {
-        const res = await txClient.execute({ sql, args });
-        return { changes: Number(res.rowsAffected || 0) };
-      },
+function readTestStore() {
+  if (!fs.existsSync(testStoreFile)) {
+    return {
+      seq: { registrations: 0, inquiries: 0, admin_users: 0, security_events: 0 },
+      registrations: [],
+      inquiries: [],
+      admin_users: [],
+      site_content: {},
+      login_attempts: {},
+      security_events: [],
+      blocked_ips: {},
     };
-    const out = await fn(tx);
-    await txClient.commit();
-    return out;
-  } catch (err) {
-    try {
-      await txClient.rollback();
-    } catch {}
-    throw err;
   }
+  return JSON.parse(fs.readFileSync(testStoreFile, 'utf8'));
+}
+
+function writeTestStore(store) {
+  fs.writeFileSync(testStoreFile, JSON.stringify(store), 'utf8');
 }
 
 export async function ensureDbReady() {
-  if (!initPromise) {
-    initPromise = (async () => {
-      await createDbAdapter();
-
-      if (sqliteDb) {
-        await execStatements(`
-          PRAGMA journal_mode = WAL;
-          PRAGMA busy_timeout = 5000;
-          PRAGMA synchronous = NORMAL;
-          PRAGMA foreign_keys = ON;
-        `);
-      }
-
-      await execStatements(`
-        CREATE TABLE IF NOT EXISTS registrations (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          registration_code TEXT NOT NULL UNIQUE,
-          student_name TEXT NOT NULL,
-          college_name TEXT NOT NULL,
-          department TEXT NOT NULL,
-          year_of_study TEXT NOT NULL,
-          email TEXT NOT NULL,
-          email_normalized TEXT NOT NULL,
-          mobile TEXT NOT NULL,
-          mobile_normalized TEXT NOT NULL,
-          event_id TEXT NOT NULL,
-          event_title TEXT NOT NULL,
-          team_name TEXT,
-          team_members_json TEXT NOT NULL DEFAULT '[]',
-          payment_status TEXT NOT NULL,
-          payment_method TEXT,
-          payment_reference TEXT,
-          fee_amount INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL,
-          checked_in_at TEXT,
-          checked_in_by TEXT,
-          bundle_code TEXT
-        );
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_email_event
-          ON registrations (email_normalized, event_id);
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_mobile_event
-          ON registrations (mobile_normalized, event_id);
-
-        CREATE TABLE IF NOT EXISTS inquiries (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          reference_code TEXT NOT NULL UNIQUE,
-          name TEXT NOT NULL,
-          email TEXT NOT NULL,
-          organization TEXT,
-          topic TEXT NOT NULL,
-          message TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS admin_users (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          username TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          role TEXT NOT NULL DEFAULT 'Organizer',
-          token_version INTEGER NOT NULL DEFAULT 1,
-          updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS site_content (
-          key TEXT PRIMARY KEY,
-          value_json TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS login_attempts (
-          attempt_key TEXT PRIMARY KEY,
-          fail_count INTEGER NOT NULL DEFAULT 0,
-          first_fail_at INTEGER NOT NULL,
-          locked_until INTEGER NOT NULL DEFAULT 0,
-          last_attempt_at INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS security_events (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          event_type TEXT NOT NULL,
-          severity TEXT NOT NULL,
-          ip_address TEXT NOT NULL,
-          method TEXT NOT NULL,
-          path TEXT NOT NULL,
-          detail TEXT NOT NULL,
-          user_agent TEXT,
-          created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_security_events_ip_id
-          ON security_events (ip_address, id DESC);
-
-        CREATE INDEX IF NOT EXISTS idx_security_events_created
-          ON security_events (created_at DESC);
-
-        CREATE TABLE IF NOT EXISTS blocked_ips (
-          ip_address TEXT PRIMARY KEY,
-          reason TEXT NOT NULL,
-          hit_count INTEGER NOT NULL DEFAULT 1,
-          blocked_until INTEGER NOT NULL,
-          created_at TEXT NOT NULL
-        );
-      `);
-
-      const adminColumns = await queryAll(`PRAGMA table_info(admin_users)`);
-      if (!adminColumns.some((col) => col.name === 'token_version')) {
-        await execStatements(
-          `ALTER TABLE admin_users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1`
-        );
-      }
-
-      const regColumns = await queryAll(`PRAGMA table_info(registrations)`);
-      if (!regColumns.some((col) => col.name === 'checked_in_at')) {
-        await execStatements(`ALTER TABLE registrations ADD COLUMN checked_in_at TEXT`);
-      }
-      if (!regColumns.some((col) => col.name === 'checked_in_by')) {
-        await execStatements(`ALTER TABLE registrations ADD COLUMN checked_in_by TEXT`);
-      }
-      if (!regColumns.some((col) => col.name === 'bundle_code')) {
-        await execStatements(`ALTER TABLE registrations ADD COLUMN bundle_code TEXT`);
-      }
-    })();
+  if (useTestStore) {
+    if (!fs.existsSync(testStoreFile)) {
+      writeTestStore(readTestStore());
+    }
+    return true;
   }
-  return initPromise;
+  if (!supabase) {
+    throw new Error(
+      'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+  return true;
 }
 
 export function getDbInfo() {
-  return { driver: driverType, persistent: persistentDb };
+  if (useTestStore) return { driver: 'test-store', persistent: false };
+  if (supabase) return { driver: 'supabase', persistent: true };
+  return { driver: 'unconfigured', persistent: false };
 }
 
 export function hashPassword(plainPassword) {
@@ -303,23 +108,63 @@ export function normalizeMobile(mobile) {
 
 export async function seedAdminIfEmpty(defaultUsername, defaultPassword) {
   await ensureDbReady();
-  const row = await queryOne(`SELECT COUNT(*) as total FROM admin_users`);
-  if (Number(row?.total || 0) === 0) {
-    const hash = hashPassword(defaultPassword);
-    await executeSql(
-      `INSERT OR IGNORE INTO admin_users (username, password_hash, role, token_version, updated_at) VALUES (?, ?, ?, 1, ?)`,
-      [String(defaultUsername).trim().toLowerCase(), hash, 'Organizer', new Date().toISOString()]
+  const cleanUser = String(defaultUsername).trim().toLowerCase();
+
+  if (useTestStore) {
+    const store = readTestStore();
+    if (store.admin_users.length === 0) {
+      store.seq.admin_users += 1;
+      store.admin_users.push({
+        id: store.seq.admin_users,
+        username: cleanUser,
+        password_hash: hashPassword(defaultPassword),
+        role: 'Organizer',
+        token_version: 1,
+        updated_at: new Date().toISOString(),
+      });
+      writeTestStore(store);
+    }
+    return;
+  }
+
+  const { count, error } = await supabase
+    .from('admin_users')
+    .select('id', { count: 'exact', head: true });
+  if (error) throw error;
+
+  if (Number(count || 0) === 0) {
+    const { error: insertErr } = await supabase.from('admin_users').upsert(
+      {
+        username: cleanUser,
+        password_hash: hashPassword(defaultPassword),
+        role: 'Organizer',
+        token_version: 1,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'username', ignoreDuplicates: true }
     );
+    if (insertErr) throw insertErr;
   }
 }
 
 export async function authenticateAdmin(username, plainPassword) {
   await ensureDbReady();
   const cleanUser = String(username || '').trim().toLowerCase();
-  const user = await queryOne(
-    `SELECT id, username, password_hash, role, token_version, updated_at FROM admin_users WHERE username = ? LIMIT 1`,
-    [cleanUser]
-  );
+
+  let user = null;
+  if (useTestStore) {
+    const store = readTestStore();
+    user = store.admin_users.find((u) => u.username === cleanUser) || null;
+  } else {
+    const { data, error } = await supabase
+      .from('admin_users')
+      .select('id, username, password_hash, role, token_version, updated_at')
+      .eq('username', cleanUser)
+      .maybeSingle();
+    if (error) throw error;
+    user = data;
+  }
+
   if (!user) return null;
   if (!verifyPasswordHash(plainPassword, user.password_hash)) return null;
   return {
@@ -333,10 +178,21 @@ export async function authenticateAdmin(username, plainPassword) {
 export async function getAdminUser(username) {
   await ensureDbReady();
   const cleanUser = String(username || '').trim().toLowerCase();
-  const user = await queryOne(
-    `SELECT id, username, password_hash, role, token_version, updated_at FROM admin_users WHERE username = ? LIMIT 1`,
-    [cleanUser]
-  );
+
+  let user = null;
+  if (useTestStore) {
+    const store = readTestStore();
+    user = store.admin_users.find((u) => u.username === cleanUser) || null;
+  } else {
+    const { data, error } = await supabase
+      .from('admin_users')
+      .select('id, username, password_hash, role, token_version, updated_at')
+      .eq('username', cleanUser)
+      .maybeSingle();
+    if (error) throw error;
+    user = data;
+  }
+
   if (!user) return null;
   return {
     id: Number(user.id),
@@ -350,57 +206,125 @@ export async function getAdminUser(username) {
 export async function changeAdminPassword(username, currentPassword, newPassword) {
   await ensureDbReady();
   const cleanUser = String(username || '').trim().toLowerCase();
-  const user = await queryOne(
-    `SELECT id, username, password_hash, role, token_version, updated_at FROM admin_users WHERE username = ? LIMIT 1`,
-    [cleanUser]
-  );
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const user = store.admin_users.find((u) => u.username === cleanUser);
+    if (!user || !verifyPasswordHash(currentPassword, user.password_hash)) {
+      return null;
+    }
+    user.password_hash = hashPassword(newPassword);
+    user.token_version = Number(user.token_version || 1) + 1;
+    user.updated_at = new Date().toISOString();
+    writeTestStore(store);
+    return getAdminUser(cleanUser);
+  }
+
+  const { data: user, error } = await supabase
+    .from('admin_users')
+    .select('id, username, password_hash, role, token_version')
+    .eq('username', cleanUser)
+    .maybeSingle();
+  if (error) throw error;
+
   if (!user || !verifyPasswordHash(currentPassword, user.password_hash)) {
     return null;
   }
+
   const nextHash = hashPassword(newPassword);
-  await executeSql(
-    `UPDATE admin_users SET password_hash = ?, token_version = token_version + 1, updated_at = ? WHERE username = ?`,
-    [nextHash, new Date().toISOString(), cleanUser]
-  );
+  const nextVersion = Number(user.token_version || 1) + 1;
+  const { error: updateErr } = await supabase
+    .from('admin_users')
+    .update({
+      password_hash: nextHash,
+      token_version: nextVersion,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('username', cleanUser);
+  if (updateErr) throw updateErr;
+
   return getAdminUser(cleanUser);
 }
 
 export async function revokeAdminSessions(username) {
   await ensureDbReady();
   const cleanUser = String(username || '').trim().toLowerCase();
-  await executeSql(
-    `UPDATE admin_users SET token_version = token_version + 1, updated_at = ? WHERE username = ?`,
-    [new Date().toISOString(), cleanUser]
-  );
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const user = store.admin_users.find((u) => u.username === cleanUser);
+    if (user) {
+      user.token_version = Number(user.token_version || 1) + 1;
+      user.updated_at = new Date().toISOString();
+      writeTestStore(store);
+    }
+    return getAdminUser(cleanUser);
+  }
+
+  const existing = await getAdminUser(cleanUser);
+  if (!existing) return null;
+
+  const { error } = await supabase
+    .from('admin_users')
+    .update({
+      token_version: Number(existing.tokenVersion || 1) + 1,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('username', cleanUser);
+  if (error) throw error;
+
   return getAdminUser(cleanUser);
 }
 
 export async function getStoredContent(key, fallbackSeed) {
   await ensureDbReady();
-  const row = await queryOne(`SELECT value_json, updated_at FROM site_content WHERE key = ? LIMIT 1`, [
-    key,
-  ]);
+
+  if (useTestStore) {
+    const store = readTestStore();
+    if (!store.site_content[key]) {
+      store.site_content[key] = {
+        value_json: structuredClone(fallbackSeed),
+        updated_at: new Date().toISOString(),
+      };
+      writeTestStore(store);
+    }
+    return store.site_content[key].value_json;
+  }
+
+  const { data: row, error } = await supabase
+    .from('site_content')
+    .select('value_json, updated_at')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) throw error;
+
   if (!row) {
-    const seededAt = new Date().toISOString();
-    await executeSql(
-      `INSERT OR IGNORE INTO site_content (key, value_json, updated_at) VALUES (?, ?, ?)`,
-      [key, JSON.stringify(fallbackSeed), seededAt]
+    const { error: upsertErr } = await supabase.from('site_content').upsert(
+      {
+        key,
+        value_json: fallbackSeed,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key', ignoreDuplicates: true }
     );
-    const reRead = await queryOne(
-      `SELECT value_json, updated_at FROM site_content WHERE key = ? LIMIT 1`,
-      [key]
-    );
-    if (reRead) {
-      try {
-        return JSON.parse(reRead.value_json);
-      } catch {
-        return fallbackSeed;
-      }
+    if (upsertErr) throw upsertErr;
+
+    const { data: reRead, error: reErr } = await supabase
+      .from('site_content')
+      .select('value_json')
+      .eq('key', key)
+      .maybeSingle();
+    if (reErr) throw reErr;
+    if (reRead?.value_json !== undefined && reRead?.value_json !== null) {
+      return typeof reRead.value_json === 'string'
+        ? JSON.parse(reRead.value_json)
+        : reRead.value_json;
     }
     return fallbackSeed;
   }
+
   try {
-    return JSON.parse(row.value_json);
+    return typeof row.value_json === 'string' ? JSON.parse(row.value_json) : row.value_json;
   } catch {
     return fallbackSeed;
   }
@@ -408,14 +332,26 @@ export async function getStoredContent(key, fallbackSeed) {
 
 export async function setStoredContent(key, valueObj) {
   await ensureDbReady();
-  await executeSql(
-    `INSERT INTO site_content (key, value_json, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET
-       value_json = excluded.value_json,
-       updated_at = excluded.updated_at`,
-    [key, JSON.stringify(valueObj), new Date().toISOString()]
+
+  if (useTestStore) {
+    const store = readTestStore();
+    store.site_content[key] = {
+      value_json: structuredClone(valueObj),
+      updated_at: new Date().toISOString(),
+    };
+    writeTestStore(store);
+    return valueObj;
+  }
+
+  const { error } = await supabase.from('site_content').upsert(
+    {
+      key,
+      value_json: valueObj,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
   );
+  if (error) throw error;
   return valueObj;
 }
 
@@ -423,21 +359,26 @@ export async function checkDuplicateRegistration({ email, mobile, eventId, event
   await ensureDbReady();
   const emailNorm = normalizeEmail(email);
   const mobileNorm = normalizeMobile(mobile);
-  const targetEventIds = Array.isArray(eventIds) && eventIds.length > 0
-    ? eventIds.map((id) => String(id).trim()).filter(Boolean)
-    : eventId
-    ? [String(eventId).trim()]
-    : [];
+  const targetEventIds =
+    Array.isArray(eventIds) && eventIds.length > 0
+      ? eventIds.map((id) => String(id).trim()).filter(Boolean)
+      : eventId
+      ? [String(eventId).trim()]
+      : [];
+
+  if (targetEventIds.length === 0) {
+    return { duplicate: false, conflicts: [] };
+  }
 
   const conflicts = [];
 
-  for (const evId of targetEventIds) {
-    if (emailNorm) {
-      const emailHit = await queryOne(
-        `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
-        [emailNorm, evId]
-      );
-      if (emailHit) {
+  if (useTestStore) {
+    const store = readTestStore();
+    for (const evId of targetEventIds) {
+      if (
+        emailNorm &&
+        store.registrations.some((r) => r.email_normalized === emailNorm && r.event_id === evId)
+      ) {
         conflicts.push({
           eventId: evId,
           field: 'email',
@@ -445,14 +386,49 @@ export async function checkDuplicateRegistration({ email, mobile, eventId, event
         });
         continue;
       }
+      if (
+        mobileNorm &&
+        mobileNorm.length >= 10 &&
+        store.registrations.some((r) => r.mobile_normalized === mobileNorm && r.event_id === evId)
+      ) {
+        conflicts.push({
+          eventId: evId,
+          field: 'mobile',
+          message: 'This mobile number is already registered for the selected event.',
+        });
+      }
+    }
+  } else {
+    let emailHits = new Set();
+    if (emailNorm) {
+      const { data, error } = await supabase
+        .from('registrations')
+        .select('event_id')
+        .eq('email_normalized', emailNorm)
+        .in('event_id', targetEventIds);
+      if (error) throw error;
+      emailHits = new Set((data || []).map((r) => r.event_id));
     }
 
+    let mobileHits = new Set();
     if (mobileNorm && mobileNorm.length >= 10) {
-      const mobileHit = await queryOne(
-        `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
-        [mobileNorm, evId]
-      );
-      if (mobileHit) {
+      const { data, error } = await supabase
+        .from('registrations')
+        .select('event_id')
+        .eq('mobile_normalized', mobileNorm)
+        .in('event_id', targetEventIds);
+      if (error) throw error;
+      mobileHits = new Set((data || []).map((r) => r.event_id));
+    }
+
+    for (const evId of targetEventIds) {
+      if (emailHits.has(evId)) {
+        conflicts.push({
+          eventId: evId,
+          field: 'email',
+          message: 'This email address is already registered for the selected event.',
+        });
+      } else if (mobileHits.has(evId)) {
         conflicts.push({
           eventId: evId,
           field: 'mobile',
@@ -479,92 +455,74 @@ export async function createRegistrationRecords(records) {
   await ensureDbReady();
   if (!Array.isArray(records) || records.length === 0) return;
 
-  try {
-    await runInTransaction(async (tx) => {
-      for (const record of records) {
-        const emailNorm = normalizeEmail(record.email);
-        const mobileNorm = normalizeMobile(record.mobile);
+  const first = records[0];
+  const dup = await checkDuplicateRegistration({
+    email: first.email,
+    mobile: first.mobile,
+    eventIds: records.map((r) => r.eventId),
+  });
+  if (dup.duplicate) {
+    const matched = records.find((r) => r.eventId === dup.eventId);
+    const err = new Error(
+      dup.field === 'email'
+        ? `This email address is already registered for ${matched?.eventTitle || dup.eventId}.`
+        : `This mobile number is already registered for ${matched?.eventTitle || dup.eventId}.`
+    );
+    err.code = dup.field === 'email' ? 'DUPLICATE_EMAIL' : 'DUPLICATE_MOBILE';
+    err.eventId = dup.eventId;
+    throw err;
+  }
 
-        const emailDup = await tx.get(
-          `SELECT id FROM registrations WHERE email_normalized = ? AND event_id = ? LIMIT 1`,
-          [emailNorm, record.eventId]
-        );
-        if (emailDup) {
-          const err = new Error(
-            `This email address is already registered for ${record.eventTitle || record.eventId}.`
-          );
-          err.code = 'DUPLICATE_EMAIL';
-          err.eventId = record.eventId;
-          throw err;
-        }
+  const rows = records.map((record) => ({
+    registration_code: record.registrationCode,
+    student_name: record.studentName,
+    college_name: record.collegeName,
+    department: record.department,
+    year_of_study: record.yearOfStudy,
+    email: record.email,
+    email_normalized: normalizeEmail(record.email),
+    mobile: record.mobile,
+    mobile_normalized: normalizeMobile(record.mobile),
+    event_id: record.eventId,
+    event_title: record.eventTitle,
+    team_name: record.teamName || null,
+    team_members_json: record.teamMembers || [],
+    payment_status: record.paymentStatus,
+    payment_method: record.paymentMethod || null,
+    payment_reference: record.paymentReference || null,
+    fee_amount: Number(record.feeAmount || 0),
+    created_at: record.createdAt,
+    bundle_code: record.bundleCode || null,
+  }));
 
-        const mobileDup = await tx.get(
-          `SELECT id FROM registrations WHERE mobile_normalized = ? AND event_id = ? LIMIT 1`,
-          [mobileNorm, record.eventId]
-        );
-        if (mobileDup) {
-          const err = new Error(
-            `This mobile number is already registered for ${record.eventTitle || record.eventId}.`
-          );
-          err.code = 'DUPLICATE_MOBILE';
-          err.eventId = record.eventId;
-          throw err;
-        }
+  if (useTestStore) {
+    const store = readTestStore();
+    for (const row of rows) {
+      store.seq.registrations += 1;
+      store.registrations.push({
+        id: store.seq.registrations,
+        ...row,
+        checked_in_at: null,
+        checked_in_by: null,
+      });
+    }
+    writeTestStore(store);
+    return;
+  }
 
-        await tx.run(
-          `INSERT INTO registrations (
-            registration_code,
-            student_name,
-            college_name,
-            department,
-            year_of_study,
-            email,
-            email_normalized,
-            mobile,
-            mobile_normalized,
-            event_id,
-            event_title,
-            team_name,
-            team_members_json,
-            payment_status,
-            payment_method,
-            payment_reference,
-            fee_amount,
-            created_at,
-            bundle_code
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            record.registrationCode,
-            record.studentName,
-            record.collegeName,
-            record.department,
-            record.yearOfStudy,
-            record.email,
-            emailNorm,
-            record.mobile,
-            mobileNorm,
-            record.eventId,
-            record.eventTitle,
-            record.teamName || null,
-            JSON.stringify(record.teamMembers || []),
-            record.paymentStatus,
-            record.paymentMethod || null,
-            record.paymentReference || null,
-            record.feeAmount || 0,
-            record.createdAt,
-            record.bundleCode || null,
-          ]
-        );
-      }
-    });
-  } catch (err) {
-    const msg = String(err?.message || err?.cause?.message || '');
-    if (msg.includes('UNIQUE constraint failed')) {
+  const { error } = await supabase.from('registrations').insert(rows);
+  if (error) {
+    if (error.code === '23505') {
+      const detail = `${error.message || ''} ${error.details || ''}`.toLowerCase();
       const dupErr = new Error('Duplicate registration detected for one of the selected events.');
-      dupErr.code = 'DUPLICATE_CONSTRAINT';
+      dupErr.code = detail.includes('email')
+        ? 'DUPLICATE_EMAIL'
+        : detail.includes('mobile')
+        ? 'DUPLICATE_MOBILE'
+        : 'DUPLICATE_CONSTRAINT';
       throw dupErr;
     }
-    throw err;
+    throw error;
   }
 }
 
@@ -574,10 +532,14 @@ export async function createRegistrationRecord(record) {
 
 function mapRegistrationRow(row) {
   let teamMembers = [];
-  try {
-    teamMembers = JSON.parse(row.team_members_json || '[]');
-  } catch {
-    teamMembers = [];
+  if (Array.isArray(row.team_members_json)) {
+    teamMembers = row.team_members_json;
+  } else if (typeof row.team_members_json === 'string') {
+    try {
+      teamMembers = JSON.parse(row.team_members_json || '[]');
+    } catch {
+      teamMembers = [];
+    }
   }
   return {
     id: Number(row.id),
@@ -605,87 +567,74 @@ function mapRegistrationRow(row) {
 
 export async function listRegistrations({ eventId = '', q = '' } = {}) {
   await ensureDbReady();
-  const conditions = [];
-  const params = [];
+  const queryText = String(q || '').trim().toLowerCase();
+
+  if (useTestStore) {
+    const store = readTestStore();
+    return store.registrations
+      .filter((row) => {
+        if (eventId && eventId !== 'all' && row.event_id !== eventId) return false;
+        if (!queryText) return true;
+        return [
+          row.student_name,
+          row.college_name,
+          row.email,
+          row.mobile,
+          row.registration_code,
+          row.team_name || '',
+        ].some((val) => String(val || '').toLowerCase().includes(queryText));
+      })
+      .sort((a, b) => Number(b.id) - Number(a.id))
+      .map(mapRegistrationRow);
+  }
+
+  let query = supabase
+    .from('registrations')
+    .select(
+      'id, registration_code, student_name, college_name, department, year_of_study, email, mobile, event_id, event_title, team_name, team_members_json, payment_status, payment_method, payment_reference, fee_amount, created_at, checked_in_at, checked_in_by, bundle_code'
+    )
+    .order('id', { ascending: false });
 
   if (eventId && eventId !== 'all') {
-    conditions.push('event_id = ?');
-    params.push(eventId);
+    query = query.eq('event_id', eventId);
   }
 
-  const query = String(q || '').trim().toLowerCase();
-  if (query) {
-    const pattern = `%${query}%`;
-    conditions.push(
-      '(LOWER(student_name) LIKE ? OR LOWER(college_name) LIKE ? OR LOWER(email) LIKE ? OR mobile LIKE ? OR LOWER(registration_code) LIKE ? OR LOWER(COALESCE(team_name, "")) LIKE ?)'
-    );
-    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+  if (queryText) {
+    const safe = queryText.replace(/[,()%*\\]/g, ' ').trim();
+    if (safe) {
+      query = query.or(
+        `student_name.ilike.%${safe}%,college_name.ilike.%${safe}%,email.ilike.%${safe}%,mobile.ilike.%${safe}%,registration_code.ilike.%${safe}%,team_name.ilike.%${safe}%`
+      );
+    }
   }
 
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = await queryAll(
-    `SELECT
-      id,
-      registration_code,
-      student_name,
-      college_name,
-      department,
-      year_of_study,
-      email,
-      mobile,
-      event_id,
-      event_title,
-      team_name,
-      team_members_json,
-      payment_status,
-      payment_method,
-      payment_reference,
-      fee_amount,
-      created_at,
-      checked_in_at,
-      checked_in_by,
-      bundle_code
-    FROM registrations
-    ${whereClause}
-    ORDER BY id DESC`,
-    params
-  );
-
-  return rows.map((row) => mapRegistrationRow(row));
+  const { data, error } = await query;
+  if (error) throw error;
+  return (data || []).map(mapRegistrationRow);
 }
 
 export async function getRegistrationByCode(registrationCode) {
   await ensureDbReady();
   const clean = String(registrationCode || '').trim().toUpperCase();
   if (!clean) return null;
-  const row = await queryOne(
-    `SELECT
-      id,
-      registration_code,
-      student_name,
-      college_name,
-      department,
-      year_of_study,
-      email,
-      mobile,
-      event_id,
-      event_title,
-      team_name,
-      team_members_json,
-      payment_status,
-      payment_method,
-      payment_reference,
-      fee_amount,
-      created_at,
-      checked_in_at,
-      checked_in_by,
-      bundle_code
-    FROM registrations
-    WHERE UPPER(registration_code) = ?
-    LIMIT 1`,
-    [clean]
-  );
-  return row ? mapRegistrationRow(row) : null;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const row = store.registrations.find(
+      (r) => String(r.registration_code).toUpperCase() === clean
+    );
+    return row ? mapRegistrationRow(row) : null;
+  }
+
+  const { data, error } = await supabase
+    .from('registrations')
+    .select(
+      'id, registration_code, student_name, college_name, department, year_of_study, email, mobile, event_id, event_title, team_name, team_members_json, payment_status, payment_method, payment_reference, fee_amount, created_at, checked_in_at, checked_in_by, bundle_code'
+    )
+    .eq('registration_code', clean)
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapRegistrationRow(data) : null;
 }
 
 export async function markRegistrationCheckedIn(registrationCode, checkedInBy = 'organizer') {
@@ -693,125 +642,135 @@ export async function markRegistrationCheckedIn(registrationCode, checkedInBy = 
   const clean = String(registrationCode || '').trim().toUpperCase();
   if (!clean) return { found: false };
 
-  return runInTransaction(async (tx) => {
-    const existing = await tx.get(
-      `SELECT
-        id,
-        registration_code,
-        student_name,
-        college_name,
-        department,
-        year_of_study,
-        email,
-        mobile,
-        event_id,
-        event_title,
-        team_name,
-        team_members_json,
-        payment_status,
-        payment_method,
-        payment_reference,
-        fee_amount,
-        created_at,
-        checked_in_at,
-        checked_in_by,
-        bundle_code
-      FROM registrations
-      WHERE UPPER(registration_code) = ?
-      LIMIT 1`,
-      [clean]
-    );
-    if (!existing) {
-      return { found: false };
-    }
-    if (existing.checked_in_at) {
-      return {
-        found: true,
-        alreadyCheckedIn: true,
-        registration: mapRegistrationRow(existing),
-      };
-    }
+  const actor = String(checkedInBy || 'organizer').slice(0, 64);
 
-    const nowIso = new Date().toISOString();
-    await tx.run(
-      `UPDATE registrations SET checked_in_at = ?, checked_in_by = ? WHERE UPPER(registration_code) = ?`,
-      [nowIso, String(checkedInBy || 'organizer').slice(0, 64), clean]
+  if (useTestStore) {
+    const store = readTestStore();
+    const row = store.registrations.find(
+      (r) => String(r.registration_code).toUpperCase() === clean
     );
-    const updated = await tx.get(
-      `SELECT
-        id,
-        registration_code,
-        student_name,
-        college_name,
-        department,
-        year_of_study,
-        email,
-        mobile,
-        event_id,
-        event_title,
-        team_name,
-        team_members_json,
-        payment_status,
-        payment_method,
-        payment_reference,
-        fee_amount,
-        created_at,
-        checked_in_at,
-        checked_in_by,
-        bundle_code
-      FROM registrations
-      WHERE UPPER(registration_code) = ?
-      LIMIT 1`,
-      [clean]
-    );
-    return {
-      found: true,
-      alreadyCheckedIn: false,
-      registration: mapRegistrationRow(updated),
-    };
-  });
+    if (!row) return { found: false };
+    if (row.checked_in_at) {
+      return { found: true, alreadyCheckedIn: true, registration: mapRegistrationRow(row) };
+    }
+    row.checked_in_at = new Date().toISOString();
+    row.checked_in_by = actor;
+    writeTestStore(store);
+    return { found: true, alreadyCheckedIn: false, registration: mapRegistrationRow(row) };
+  }
+
+  const existing = await getRegistrationByCode(clean);
+  if (!existing) return { found: false };
+  if (existing.checkedInAt) {
+    return { found: true, alreadyCheckedIn: true, registration: existing };
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: updated, error } = await supabase
+    .from('registrations')
+    .update({ checked_in_at: nowIso, checked_in_by: actor })
+    .eq('registration_code', clean)
+    .is('checked_in_at', null)
+    .select(
+      'id, registration_code, student_name, college_name, department, year_of_study, email, mobile, event_id, event_title, team_name, team_members_json, payment_status, payment_method, payment_reference, fee_amount, created_at, checked_in_at, checked_in_by, bundle_code'
+    )
+    .maybeSingle();
+  if (error) throw error;
+
+  if (!updated) {
+    const latest = await getRegistrationByCode(clean);
+    return latest
+      ? { found: true, alreadyCheckedIn: true, registration: latest }
+      : { found: false };
+  }
+
+  return {
+    found: true,
+    alreadyCheckedIn: false,
+    registration: mapRegistrationRow(updated),
+  };
 }
 
 export async function deleteRegistrationById(id) {
   await ensureDbReady();
   const numericId = Number(id);
   if (!Number.isInteger(numericId) || numericId <= 0) return false;
-  const info = await executeSql(`DELETE FROM registrations WHERE id = ?`, [numericId]);
-  return info.changes > 0;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const before = store.registrations.length;
+    store.registrations = store.registrations.filter((r) => Number(r.id) !== numericId);
+    writeTestStore(store);
+    return store.registrations.length < before;
+  }
+
+  const { data, error } = await supabase
+    .from('registrations')
+    .delete()
+    .eq('id', numericId)
+    .select('id');
+  if (error) throw error;
+  return Array.isArray(data) && data.length > 0;
 }
 
 export async function createInquiryRecord(record) {
   await ensureDbReady();
-  await executeSql(
-    `INSERT INTO inquiries (
-      reference_code,
-      name,
-      email,
-      organization,
-      topic,
-      message,
-      created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      record.referenceCode,
-      record.name,
-      record.email,
-      record.organization || null,
-      record.topic,
-      record.message,
-      record.createdAt,
-    ]
-  );
+
+  if (useTestStore) {
+    const store = readTestStore();
+    store.seq.inquiries += 1;
+    store.inquiries.push({
+      id: store.seq.inquiries,
+      reference_code: record.referenceCode,
+      name: record.name,
+      email: record.email,
+      organization: record.organization || null,
+      topic: record.topic,
+      message: record.message,
+      created_at: record.createdAt,
+    });
+    writeTestStore(store);
+    return;
+  }
+
+  const { error } = await supabase.from('inquiries').insert({
+    reference_code: record.referenceCode,
+    name: record.name,
+    email: record.email,
+    organization: record.organization || null,
+    topic: record.topic,
+    message: record.message,
+    created_at: record.createdAt,
+  });
+  if (error) throw error;
 }
 
 export async function listInquiries() {
   await ensureDbReady();
-  const rows = await queryAll(
-    `SELECT id, reference_code, name, email, organization, topic, message, created_at
-     FROM inquiries
-     ORDER BY id DESC`
-  );
-  return rows.map((row) => ({
+
+  if (useTestStore) {
+    const store = readTestStore();
+    return [...store.inquiries]
+      .sort((a, b) => Number(b.id) - Number(a.id))
+      .map((row) => ({
+        id: Number(row.id),
+        referenceCode: row.reference_code,
+        name: row.name,
+        email: row.email,
+        organization: row.organization,
+        topic: row.topic,
+        message: row.message,
+        createdAt: row.created_at,
+      }));
+  }
+
+  const { data, error } = await supabase
+    .from('inquiries')
+    .select('id, reference_code, name, email, organization, topic, message, created_at')
+    .order('id', { ascending: false });
+  if (error) throw error;
+
+  return (data || []).map((row) => ({
     id: Number(row.id),
     referenceCode: row.reference_code,
     name: row.name,
@@ -826,8 +785,9 @@ export async function listInquiries() {
 export async function checkDatabaseReady() {
   try {
     await ensureDbReady();
-    const row = await queryOne(`SELECT 1 AS ok`);
-    return Number(row?.ok) === 1;
+    if (useTestStore) return true;
+    const { error } = await supabase.from('site_content').select('key').limit(1);
+    return !error;
   } catch {
     return false;
   }
@@ -835,8 +795,17 @@ export async function checkDatabaseReady() {
 
 export async function getPublicStats() {
   await ensureDbReady();
-  const row = await queryOne(`SELECT COUNT(*) as total FROM registrations`);
-  return { totalRegistrations: Number(row?.total || 0) };
+
+  if (useTestStore) {
+    const store = readTestStore();
+    return { totalRegistrations: store.registrations.length };
+  }
+
+  const { count, error } = await supabase
+    .from('registrations')
+    .select('id', { count: 'exact', head: true });
+  if (error) throw error;
+  return { totalRegistrations: Number(count || 0) };
 }
 
 // ---------- Security Audit, Brute-Force Lockout & Auto-IP Quarantine ----------
@@ -862,13 +831,24 @@ export async function checkLoginLockout(ipAddress, username) {
   const keys = buildLoginAttemptKeys(ipAddress, username);
   let maxLockedUntil = 0;
 
-  for (const key of keys) {
-    const row = await queryOne(
-      `SELECT attempt_key, fail_count, first_fail_at, locked_until, last_attempt_at FROM login_attempts WHERE attempt_key = ? LIMIT 1`,
-      [key]
-    );
-    if (row && Number(row.locked_until) > now && Number(row.locked_until) > maxLockedUntil) {
-      maxLockedUntil = Number(row.locked_until);
+  if (useTestStore) {
+    const store = readTestStore();
+    for (const key of keys) {
+      const row = store.login_attempts[key];
+      if (row && Number(row.locked_until) > now && Number(row.locked_until) > maxLockedUntil) {
+        maxLockedUntil = Number(row.locked_until);
+      }
+    }
+  } else {
+    const { data, error } = await supabase
+      .from('login_attempts')
+      .select('attempt_key, locked_until')
+      .in('attempt_key', keys);
+    if (error) throw error;
+    for (const row of data || []) {
+      if (Number(row.locked_until) > now && Number(row.locked_until) > maxLockedUntil) {
+        maxLockedUntil = Number(row.locked_until);
+      }
     }
   }
 
@@ -888,36 +868,63 @@ export async function recordLoginFailure(ipAddress, username) {
   let maxFailCount = 0;
   let maxLockedUntil = 0;
 
-  await runInTransaction(async (tx) => {
+  if (useTestStore) {
+    const store = readTestStore();
     for (const key of keys) {
-      const existing = await tx.get(
-        `SELECT attempt_key, fail_count, first_fail_at, locked_until, last_attempt_at FROM login_attempts WHERE attempt_key = ? LIMIT 1`,
-        [key]
-      );
+      const existing = store.login_attempts[key];
       let failCount = 1;
       let firstFailAt = now;
-
       if (existing && now - Number(existing.first_fail_at) <= LOGIN_WINDOW_MS) {
         failCount = Number(existing.fail_count) + 1;
         firstFailAt = Number(existing.first_fail_at);
       }
-
       const lockedUntil = failCount >= MAX_LOGIN_FAILURES ? now + LOGIN_LOCKOUT_MS : 0;
-
-      await tx.run(
-        `INSERT INTO login_attempts (attempt_key, fail_count, first_fail_at, locked_until, last_attempt_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(attempt_key) DO UPDATE SET
-           fail_count = excluded.fail_count,
-           first_fail_at = excluded.first_fail_at,
-           locked_until = excluded.locked_until,
-           last_attempt_at = excluded.last_attempt_at`,
-        [key, failCount, firstFailAt, lockedUntil, now]
-      );
+      store.login_attempts[key] = {
+        attempt_key: key,
+        fail_count: failCount,
+        first_fail_at: firstFailAt,
+        locked_until: lockedUntil,
+        last_attempt_at: now,
+      };
       if (failCount > maxFailCount) maxFailCount = failCount;
       if (lockedUntil > maxLockedUntil) maxLockedUntil = lockedUntil;
     }
-  });
+    writeTestStore(store);
+  } else {
+    const { data: existingRows, error } = await supabase
+      .from('login_attempts')
+      .select('attempt_key, fail_count, first_fail_at')
+      .in('attempt_key', keys);
+    if (error) throw error;
+
+    const existingMap = new Map((existingRows || []).map((r) => [r.attempt_key, r]));
+    const upserts = [];
+
+    for (const key of keys) {
+      const existing = existingMap.get(key);
+      let failCount = 1;
+      let firstFailAt = now;
+      if (existing && now - Number(existing.first_fail_at) <= LOGIN_WINDOW_MS) {
+        failCount = Number(existing.fail_count) + 1;
+        firstFailAt = Number(existing.first_fail_at);
+      }
+      const lockedUntil = failCount >= MAX_LOGIN_FAILURES ? now + LOGIN_LOCKOUT_MS : 0;
+      upserts.push({
+        attempt_key: key,
+        fail_count: failCount,
+        first_fail_at: firstFailAt,
+        locked_until: lockedUntil,
+        last_attempt_at: now,
+      });
+      if (failCount > maxFailCount) maxFailCount = failCount;
+      if (lockedUntil > maxLockedUntil) maxLockedUntil = lockedUntil;
+    }
+
+    const { error: upsertErr } = await supabase
+      .from('login_attempts')
+      .upsert(upserts, { onConflict: 'attempt_key' });
+    if (upsertErr) throw upsertErr;
+  }
 
   return {
     locked: maxLockedUntil > now,
@@ -930,19 +937,42 @@ export async function recordLoginFailure(ipAddress, username) {
 
 export async function clearLoginFailures(ipAddress, username) {
   await ensureDbReady();
-  for (const key of buildLoginAttemptKeys(ipAddress, username)) {
-    await executeSql(`DELETE FROM login_attempts WHERE attempt_key = ?`, [key]);
+  const keys = buildLoginAttemptKeys(ipAddress, username);
+  if (keys.length === 0) return;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    for (const key of keys) {
+      delete store.login_attempts[key];
+    }
+    writeTestStore(store);
+    return;
   }
+
+  const { error } = await supabase.from('login_attempts').delete().in('attempt_key', keys);
+  if (error) throw error;
 }
 
 export async function isIpQuarantined(ipAddress) {
   await ensureDbReady();
   if (!ipAddress) return { blocked: false };
-  const row = await queryOne(
-    `SELECT ip_address, reason, hit_count, blocked_until, created_at FROM blocked_ips WHERE ip_address = ? LIMIT 1`,
-    [String(ipAddress).trim()]
-  );
+  const cleanIp = String(ipAddress).trim();
   const now = Date.now();
+
+  let row = null;
+  if (useTestStore) {
+    const store = readTestStore();
+    row = store.blocked_ips[cleanIp] || null;
+  } else {
+    const { data, error } = await supabase
+      .from('blocked_ips')
+      .select('ip_address, reason, hit_count, blocked_until, created_at')
+      .eq('ip_address', cleanIp)
+      .maybeSingle();
+    if (error) throw error;
+    row = data;
+  }
+
   if (!row || Number(row.blocked_until) <= now) {
     return { blocked: false };
   }
@@ -967,51 +997,83 @@ export async function recordSecurityEvent({
   const nowIso = new Date(now).toISOString();
   const safeIp = String(ipAddress || 'unknown').slice(0, 64);
 
-  await executeSql(
-    `INSERT INTO security_events (event_type, severity, ip_address, method, path, detail, user_agent, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      String(eventType || 'SECURITY_EVENT').slice(0, 64),
-      String(severity || 'medium').slice(0, 16),
-      safeIp,
-      String(method || 'GET').slice(0, 12),
-      String(reqPath || '/').slice(0, 200),
-      String(detail || '').slice(0, 240),
-      String(userAgent || '').slice(0, 180),
-      nowIso,
-    ]
-  );
-
-  if (now % 25 === 0) {
-    await executeSql(
-      `DELETE FROM security_events WHERE id NOT IN (SELECT id FROM security_events ORDER BY id DESC LIMIT 1500)`
-    );
-  }
+  const eventRow = {
+    event_type: String(eventType || 'SECURITY_EVENT').slice(0, 64),
+    severity: String(severity || 'medium').slice(0, 16),
+    ip_address: safeIp,
+    method: String(method || 'GET').slice(0, 12),
+    path: String(reqPath || '/').slice(0, 200),
+    detail: String(detail || '').slice(0, 240),
+    user_agent: String(userAgent || '').slice(0, 180),
+    created_at: nowIso,
+  };
 
   let autoBlocked = false;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    store.seq.security_events += 1;
+    store.security_events.push({ id: store.seq.security_events, ...eventRow });
+    if (store.security_events.length > 1500) {
+      store.security_events = store.security_events.slice(-1500);
+    }
+
+    if ((severity === 'high' || severity === 'critical') && safeIp !== 'unknown') {
+      const windowIso = new Date(now - THREAT_WINDOW_MS).toISOString();
+      const threatCount = store.security_events.filter(
+        (e) =>
+          e.ip_address === safeIp &&
+          (e.severity === 'high' || e.severity === 'critical') &&
+          e.created_at >= windowIso
+      ).length;
+      if (threatCount >= AUTO_BAN_THRESHOLD) {
+        const prev = store.blocked_ips[safeIp];
+        store.blocked_ips[safeIp] = {
+          ip_address: safeIp,
+          reason: `Auto-quarantined after ${threatCount} malicious security events (${eventType})`,
+          hit_count: Number(prev?.hit_count || 0) + 1,
+          blocked_until: now + IP_BAN_DURATION_MS,
+          created_at: prev?.created_at || nowIso,
+        };
+        autoBlocked = true;
+      }
+    }
+    writeTestStore(store);
+    return { autoBlocked };
+  }
+
+  const { error: insErr } = await supabase.from('security_events').insert(eventRow);
+  if (insErr) throw insErr;
+
   if ((severity === 'high' || severity === 'critical') && safeIp !== 'unknown') {
     const windowIso = new Date(now - THREAT_WINDOW_MS).toISOString();
-    const row = await queryOne(
-      `SELECT COUNT(*) AS total FROM security_events WHERE ip_address = ? AND severity IN ('high', 'critical') AND created_at >= ?`,
-      [safeIp, windowIso]
-    );
-    const threatCount = Number(row?.total || 0);
+    const { count, error: cntErr } = await supabase
+      .from('security_events')
+      .select('id', { count: 'exact', head: true })
+      .eq('ip_address', safeIp)
+      .in('severity', ['high', 'critical'])
+      .gte('created_at', windowIso);
+    if (cntErr) throw cntErr;
+
+    const threatCount = Number(count || 0);
     if (threatCount >= AUTO_BAN_THRESHOLD) {
-      await executeSql(
-        `INSERT INTO blocked_ips (ip_address, reason, hit_count, blocked_until, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(ip_address) DO UPDATE SET
-           reason = excluded.reason,
-           hit_count = blocked_ips.hit_count + 1,
-           blocked_until = excluded.blocked_until`,
-        [
-          safeIp,
-          `Auto-quarantined after ${threatCount} malicious security events (${eventType})`,
-          1,
-          now + IP_BAN_DURATION_MS,
-          nowIso,
-        ]
+      const { data: existingBan } = await supabase
+        .from('blocked_ips')
+        .select('hit_count')
+        .eq('ip_address', safeIp)
+        .maybeSingle();
+
+      const { error: banErr } = await supabase.from('blocked_ips').upsert(
+        {
+          ip_address: safeIp,
+          reason: `Auto-quarantined after ${threatCount} malicious security events (${eventType})`,
+          hit_count: Number(existingBan?.hit_count || 0) + 1,
+          blocked_until: now + IP_BAN_DURATION_MS,
+          created_at: nowIso,
+        },
+        { onConflict: 'ip_address' }
       );
+      if (banErr) throw banErr;
       autoBlocked = true;
     }
   }
@@ -1023,82 +1085,173 @@ export async function unblockIpAddress(ipAddress) {
   await ensureDbReady();
   const cleanIp = String(ipAddress || '').trim();
   if (!cleanIp) return false;
-  const info = await executeSql(`DELETE FROM blocked_ips WHERE ip_address = ?`, [cleanIp]);
-  await executeSql(`DELETE FROM login_attempts WHERE attempt_key = ?`, [`ip:${cleanIp}`]);
-  return info.changes > 0;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const existed = Boolean(store.blocked_ips[cleanIp]);
+    delete store.blocked_ips[cleanIp];
+    delete store.login_attempts[`ip:${cleanIp}`];
+    writeTestStore(store);
+    return existed;
+  }
+
+  const { data, error } = await supabase
+    .from('blocked_ips')
+    .delete()
+    .eq('ip_address', cleanIp)
+    .select('ip_address');
+  if (error) throw error;
+
+  await supabase.from('login_attempts').delete().eq('attempt_key', `ip:${cleanIp}`);
+  return Array.isArray(data) && data.length > 0;
 }
 
 export async function getSecurityOverview(limit = 40) {
   await ensureDbReady();
   const now = Date.now();
   const cutoff24h = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-  const stats =
-    (await queryOne(
-      `SELECT
-        COUNT(*) AS total,
-        SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END) AS critical_count,
-        SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END) AS high_count
-      FROM security_events
-      WHERE created_at >= ?`,
-      [cutoff24h]
-    )) || {};
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 40));
 
-  const blockedRows = await queryAll(
-    `SELECT ip_address, reason, hit_count, blocked_until, created_at FROM blocked_ips WHERE blocked_until > ? ORDER BY blocked_until DESC`,
-    [now]
-  );
-  const blockedIps = blockedRows.map((b) => ({
-    ipAddress: b.ip_address,
-    reason: b.reason,
-    hitCount: Number(b.hit_count || 1),
-    retryAfterSeconds: Math.max(1, Math.ceil((Number(b.blocked_until) - now) / 1000)),
-    createdAt: b.created_at,
-  }));
+  let totalThreats = 0;
+  let criticalCount = 0;
+  let highCount = 0;
+  let blockedIps = [];
+  let lockedLogins = [];
+  let recentEvents = [];
 
-  const lockedRows = await queryAll(
-    `SELECT attempt_key, fail_count, locked_until FROM login_attempts WHERE locked_until > ? ORDER BY locked_until DESC`,
-    [now]
-  );
-  const lockedLogins = lockedRows.map((l) => ({
-    key: l.attempt_key,
-    failCount: Number(l.fail_count || 0),
-    retryAfterSeconds: Math.max(1, Math.ceil((Number(l.locked_until) - now) / 1000)),
-  }));
+  if (useTestStore) {
+    const store = readTestStore();
+    const events24h = store.security_events.filter((e) => e.created_at >= cutoff24h);
+    totalThreats = events24h.length;
+    criticalCount = events24h.filter((e) => e.severity === 'critical').length;
+    highCount = events24h.filter((e) => e.severity === 'high').length;
 
-  const eventRows = await queryAll(
-    `SELECT id, event_type, severity, ip_address, method, path, detail, user_agent, created_at
-     FROM security_events
-     ORDER BY id DESC
-     LIMIT ?`,
-    [Math.max(1, Math.min(100, Number(limit) || 40))]
-  );
-  const recentEvents = eventRows.map((e) => ({
-    id: Number(e.id),
-    eventType: e.event_type,
-    severity: e.severity,
-    ipAddress: e.ip_address,
-    method: e.method,
-    path: e.path,
-    detail: e.detail,
-    createdAt: e.created_at,
-  }));
+    blockedIps = Object.values(store.blocked_ips)
+      .filter((b) => Number(b.blocked_until) > now)
+      .sort((a, b) => Number(b.blocked_until) - Number(a.blocked_until))
+      .map((b) => ({
+        ipAddress: b.ip_address,
+        reason: b.reason,
+        hitCount: Number(b.hit_count || 1),
+        retryAfterSeconds: Math.max(1, Math.ceil((Number(b.blocked_until) - now) / 1000)),
+        createdAt: b.created_at,
+      }));
+
+    lockedLogins = Object.values(store.login_attempts)
+      .filter((l) => Number(l.locked_until) > now)
+      .sort((a, b) => Number(b.locked_until) - Number(a.locked_until))
+      .map((l) => ({
+        key: l.attempt_key,
+        failCount: Number(l.fail_count || 0),
+        retryAfterSeconds: Math.max(1, Math.ceil((Number(l.locked_until) - now) / 1000)),
+      }));
+
+    recentEvents = [...store.security_events]
+      .sort((a, b) => Number(b.id) - Number(a.id))
+      .slice(0, safeLimit)
+      .map((e) => ({
+        id: Number(e.id),
+        eventType: e.event_type,
+        severity: e.severity,
+        ipAddress: e.ip_address,
+        method: e.method,
+        path: e.path,
+        detail: e.detail,
+        createdAt: e.created_at,
+      }));
+  } else {
+    const [
+      totalRes,
+      critRes,
+      highRes,
+      blockedRes,
+      lockedRes,
+      eventsRes,
+    ] = await Promise.all([
+      supabase
+        .from('security_events')
+        .select('id', { count: 'exact', head: true })
+        .gte('created_at', cutoff24h),
+      supabase
+        .from('security_events')
+        .select('id', { count: 'exact', head: true })
+        .eq('severity', 'critical')
+        .gte('created_at', cutoff24h),
+      supabase
+        .from('security_events')
+        .select('id', { count: 'exact', head: true })
+        .eq('severity', 'high')
+        .gte('created_at', cutoff24h),
+      supabase
+        .from('blocked_ips')
+        .select('ip_address, reason, hit_count, blocked_until, created_at')
+        .gt('blocked_until', now)
+        .order('blocked_until', { ascending: false }),
+      supabase
+        .from('login_attempts')
+        .select('attempt_key, fail_count, locked_until')
+        .gt('locked_until', now)
+        .order('locked_until', { ascending: false }),
+      supabase
+        .from('security_events')
+        .select('id, event_type, severity, ip_address, method, path, detail, created_at')
+        .order('id', { ascending: false })
+        .limit(safeLimit),
+    ]);
+
+    if (totalRes.error) throw totalRes.error;
+    if (critRes.error) throw critRes.error;
+    if (highRes.error) throw highRes.error;
+    if (blockedRes.error) throw blockedRes.error;
+    if (lockedRes.error) throw lockedRes.error;
+    if (eventsRes.error) throw eventsRes.error;
+
+    totalThreats = Number(totalRes.count || 0);
+    criticalCount = Number(critRes.count || 0);
+    highCount = Number(highRes.count || 0);
+
+    blockedIps = (blockedRes.data || []).map((b) => ({
+      ipAddress: b.ip_address,
+      reason: b.reason,
+      hitCount: Number(b.hit_count || 1),
+      retryAfterSeconds: Math.max(1, Math.ceil((Number(b.blocked_until) - now) / 1000)),
+      createdAt: b.created_at,
+    }));
+
+    lockedLogins = (lockedRes.data || []).map((l) => ({
+      key: l.attempt_key,
+      failCount: Number(l.fail_count || 0),
+      retryAfterSeconds: Math.max(1, Math.ceil((Number(l.locked_until) - now) / 1000)),
+    }));
+
+    recentEvents = (eventsRes.data || []).map((e) => ({
+      id: Number(e.id),
+      eventType: e.event_type,
+      severity: e.severity,
+      ipAddress: e.ip_address,
+      method: e.method,
+      path: e.path,
+      detail: e.detail,
+      createdAt: e.created_at,
+    }));
+  }
 
   return {
     posture: {
       wafPayloadInspection: true,
-      sqliteBruteForceLockout: true,
+      persistentBruteForceLockout: true,
       csrfDoubleSubmitAndOrigin: true,
       sessionTokenVersionRevocation: true,
       autoIpQuarantineThreshold: AUTO_BAN_THRESHOLD,
       ipQuarantineMinutes: Math.round(IP_BAN_DURATION_MS / 60000),
       maxLoginFailures: MAX_LOGIN_FAILURES,
-      dbDriver: driverType,
-      persistentDb,
+      dbDriver: getDbInfo().driver,
+      persistentDb: getDbInfo().persistent,
     },
     stats24h: {
-      totalThreats: Number(stats.total || 0),
-      critical: Number(stats.critical_count || 0),
-      high: Number(stats.high_count || 0),
+      totalThreats,
+      critical: criticalCount,
+      high: highCount,
     },
     blockedIps,
     lockedLogins,

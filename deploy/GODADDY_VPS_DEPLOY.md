@@ -1,9 +1,9 @@
 # Deploying SARVAM 2027 on GoDaddy VPS (All-in-One)
 
-This guide deploys the full **SARVAM 2027** stack (React/Vite frontend + Express 5 API + persistent SQLite database `server/data/sarvam27.sqlite`) on a **GoDaddy Ubuntu VPS** using **Node.js 22 LTS**, **PM2**, **Nginx**, and **Let's Encrypt HTTPS**.
+This guide deploys the full **SARVAM 2027** stack (React/Vite frontend + Express 5 API + Supabase PostgreSQL backend) on a **GoDaddy Ubuntu VPS** using **Node.js 22 LTS**, **PM2**, **Nginx**, and **Let's Encrypt HTTPS**.
 
-> **Why GoDaddy VPS instead of Vercel?**  
-> The backend uses `node:sqlite` (`server/data/sarvam27.sqlite`) for registrations, duplicate checks, pass QR check-in, and admin state. A GoDaddy Ubuntu VPS keeps the SQLite database persistent on disk alongside the built frontend.
+> **Database Setup:**  
+> Run `supabase/schema.sql` in your Supabase SQL Editor and pass `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` into the VPS `.env` (or pass them to `setup.sh`). Both Vercel and GoDaddy VPS share the exact same Supabase PostgreSQL database.
 
 ---
 
@@ -24,7 +24,7 @@ SSH into your GoDaddy Ubuntu VPS (`ssh root@<YOUR_VPS_IP>`) and run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/testingwebsite-easa/Sarvam/main/deploy/godaddy-vps-setup.sh -o setup.sh
-sudo DOMAIN=yourdomain.com ADMIN_PASS='ChooseAStrongPassword123!' bash setup.sh
+sudo DOMAIN=yourdomain.com ADMIN_PASS='ChooseAStrongPassword123!' SUPABASE_URL='https://your-project.supabase.co' SUPABASE_SERVICE_ROLE_KEY='your-service-role-key' bash setup.sh
 ```
 
 Wait 1–2 minutes for Node 22, PM2, dependencies, `vite build`, and Nginx to finish.

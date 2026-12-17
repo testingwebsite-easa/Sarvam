@@ -5,7 +5,7 @@ Multi-page web application for **SARVAM 2027**, hosted by **EASA College of Engi
 ## Tech Stack
 
 - **Frontend:** React 19, Vite 8, React Router DOM 7, Tailwind CSS v4, GSAP + ScrollTrigger, Framer Motion, Lenis Smooth Scroll, Lucide React, React Three Fiber + Three.js
-- **Backend:** Express 5, `node:sqlite` (WAL SQLite database), Zod v4 validation, Helmet security headers, Express Rate Limit
+- **Backend:** Express 5, Supabase PostgreSQL (`@supabase/supabase-js`), Zod v4 validation, Helmet security headers, Express Rate Limit
 
 ---
 
@@ -60,5 +60,5 @@ npm run security:check   # Launches isolated multi-worker server & tests 12 secu
 ```
 
 - **WAF & Injection Guard:** Blocks SQL injection (`SQLI_ATTEMPT`), XSS/script/event-handler payloads (`XSS_ATTEMPT`), prototype pollution (`__proto__`, `constructor`), path probes (`.env`, `.git`, `.sqlite`, traversal), parameter pollution, and oversized bodies (`413`).
-- **Auth & CSRF Protection:** Shared SQLite persistent brute-force login lockout (`5` failed attempts -> `15m` lock), `token_version` cross-worker session revocation on password change or manual revoke, `SameSite=Strict` + `HttpOnly` cookies, Fetch-Metadata (`Sec-Fetch-Site`), Origin/Content-Type checks, and double-submit `X-CSRF-Token` validation on admin mutations.
+- **Auth & CSRF Protection:** Shared Supabase persistent brute-force login lockout (`5` failed attempts -> `15m` lock), `token_version` cross-worker session revocation on password change or manual revoke, `SameSite=Strict` + `HttpOnly` cookies, Fetch-Metadata (`Sec-Fetch-Site`), Origin/Content-Type checks, and double-submit `X-CSRF-Token` validation on admin mutations.
 - **Auto-IP Quarantine & Organizer Security Console:** Repeated malicious probes (`>= 6` high/critical hits) automatically quarantine the source IP; `/admin` → **Inquiries & Security** shows live blocked counts, quarantined IPs with one-click unblock, active lockouts, and recent threat logs.

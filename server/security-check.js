@@ -69,7 +69,7 @@ function killTree(pid) {
 async function main() {
   const testPort = Number(process.env.SEC_TEST_PORT || 3094);
   const workerBasePort = testPort + 200;
-  const tmpDb = path.join(os.tmpdir(), `sarvam-sec-audit-${process.pid}.sqlite`);
+  const tmpStore = path.join(os.tmpdir(), `sarvam-sec-audit-${process.pid}.json`);
   const baseUrl = `http://127.0.0.1:${testPort}`;
 
   let lbProc = null;
@@ -91,7 +91,7 @@ async function main() {
         HOST: '127.0.0.1',
         LB_BASE_PORT: String(workerBasePort),
         LB_WORKERS: '2',
-        SARVAM_DB_PATH: tmpDb,
+        SARVAM_TEST_STORE_FILE: tmpStore,
         ADMIN_USERNAME: 'admin',
         ADMIN_PASSWORD: 'sarvam2027admin',
       },
@@ -429,7 +429,7 @@ async function main() {
       pass('Legitimate Traffic Compatibility', 'Real student registration succeeded (201) with zero false positives');
     }
 
-    // 12. Persistent SQLite Brute-Force Login Lockout (5 fails -> 429 ACCOUNT_LOCKED)
+    // 12. Persistent Brute-Force Login Lockout (5 fails -> 429 ACCOUNT_LOCKED)
     // Use distinct loopback IP 127.0.0.3 so 127.0.0.2's WAF IP quarantine doesn't preempt login lockout check
     let bruteLocalIp = attackerLocalIp;
     try {
@@ -463,7 +463,7 @@ async function main() {
       assert.ok(lockedResp, 'Expected 429 ACCOUNT_LOCKED after repeated login failures');
       assert.equal(lockedResp.json?.code, 'ACCOUNT_LOCKED');
       assert.ok(lockedResp.headers['retry-after']);
-      pass('Persistent SQLite Brute-Force Lockout', `Locked login at 429 after 5 failed attempts (Retry-After=${lockedResp.headers['retry-after']}s)`);
+      pass('Persistent Brute-Force Lockout', `Locked login at 429 after 5 failed attempts (Retry-After=${lockedResp.headers['retry-after']}s)`);
     }
 
     // 13. Auto-IP Quarantine & Admin Unblock Flow
@@ -518,7 +518,7 @@ async function main() {
       assert.equal(secStatus.status, 200);
       assert.ok(secStatus.json.stats24h.totalThreats >= 6);
       assert.ok(secStatus.json.blockedIps.length >= 1 || secStatus.json.lockedLogins.length >= 1);
-      pass('Security Audit Telemetry & Quarantine', `Logged ${secStatus.json.stats24h.totalThreats} threats cleanly in SQLite`);
+      pass('Security Audit Telemetry & Quarantine', `Logged ${secStatus.json.stats24h.totalThreats} threats cleanly in persistent store`);
     }
 
     console.log(
@@ -527,11 +527,9 @@ async function main() {
   } finally {
     killTree(lbProc?.pid);
     await wait(300);
-    for (const ext of ['', '-wal', '-shm']) {
-      try {
-        if (fs.existsSync(tmpDb + ext)) fs.unlinkSync(tmpDb + ext);
-      } catch {}
-    }
+    try {
+      if (fs.existsSync(tmpStore)) fs.unlinkSync(tmpStore);
+    } catch {}
   }
 }
 

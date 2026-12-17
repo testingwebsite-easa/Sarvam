@@ -192,7 +192,7 @@ export function createPreBodySecurityMiddleware(allowedOrigins) {
       const clientIp = extractClientIp(req);
       req.clientIp = clientIp;
 
-      // 1. Check active SQLite auto-quarantine IP block
+      // 1. Check active auto-quarantine IP block
       const quarantine = await isIpQuarantined(clientIp);
       if (quarantine.blocked) {
         res.setHeader('Retry-After', String(quarantine.retryAfterSeconds));

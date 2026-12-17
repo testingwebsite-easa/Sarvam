@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SARVAM 2027 — All-in-One GoDaddy Ubuntu VPS Setup Script (Node 22 + PM2 + SQLite + Nginx + Certbot)
+# SARVAM 2027 — All-in-One GoDaddy Ubuntu VPS Setup Script (Node 22 + PM2 + Supabase + Nginx + Certbot)
 # Usage:
-#   sudo DOMAIN=yourdomain.com ADMIN_PASS='StrongPass123!' bash deploy/godaddy-vps-setup.sh
+#   sudo DOMAIN=yourdomain.com ADMIN_PASS='StrongPass123!' SUPABASE_URL='https://...' SUPABASE_SERVICE_ROLE_KEY='...' bash deploy/godaddy-vps-setup.sh
 
 DOMAIN="${DOMAIN:-_}"
 APP_DIR="${APP_DIR:-/var/www/sarvam27}"
 REPO_URL="${REPO_URL:-https://github.com/testingwebsite-easa/Sarvam.git}"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-sarvam2027admin}"
+SUPABASE_URL="${SUPABASE_URL:-}"
+SUPABASE_SERVICE_ROLE_KEY="${SUPABASE_SERVICE_ROLE_KEY:-}"
 
 echo "[1/6] Installing system packages, Nginx, and Certbot..."
 apt-get update -y
 apt-get install -y curl git nginx certbot python3-certbot-nginx
 
-if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 22 ]; then
-  echo "[2/6] Installing Node.js 22 LTS (required for node:sqlite)..."
+if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]; then
+  echo "[2/6] Installing Node.js 22 LTS..."
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y nodejs
 fi
@@ -57,6 +59,8 @@ TRUST_PROXY=true
 ADMIN_USERNAME=${ADMIN_USER}
 ADMIN_PASSWORD=${ADMIN_PASS}
 SESSION_SECRET=${SECRET}
+SUPABASE_URL=${SUPABASE_URL}
+SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
 EOF
   chmod 600 .env
 fi
