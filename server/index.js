@@ -24,6 +24,8 @@ import {
   getRegistrationByCode,
   getSecurityOverview,
   getStoredContent,
+  isDatabaseConfigError,
+  isDatabaseConnectionError,
   isMissingTableError,
   isPermissionDeniedError,
   listAdminPaymentsOverview,
@@ -222,12 +224,19 @@ async function getLiveSchedule() {
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-app.use(async (_req, _res, next) => {
+app.use(async (req, _res, next) => {
+  if (
+    req.path === '/api/health' ||
+    req.path === '/api/health/live' ||
+    req.path === '/api/health/ready'
+  ) {
+    return next();
+  }
   try {
     await ensureServerBootstrapped();
-    next();
+    return next();
   } catch (err) {
-    next(err);
+    return next(err);
   }
 });
 
@@ -1736,6 +1745,22 @@ app.use((err, _req, res, _next) => {
       message: isPermissionDeniedError(err)
         ? 'Supabase role lacks table permissions (42501). Run the GRANT statements from supabase/schema.sql in Supabase SQL Editor.'
         : 'Database tables are not created yet. Run supabase/schema.sql in Supabase Dashboard -> SQL Editor.',
+    });
+  }
+  if (isDatabaseConfigError(err)) {
+    return res.status(503).json({
+      ok: false,
+      code: 'DB_NOT_CONFIGURED',
+      message:
+        'Supabase backend environment variables (SUPABASE_URL and SUPABASE_SECRET_KEY) are missing or invalid in your deployment settings.',
+    });
+  }
+  if (isDatabaseConnectionError(err)) {
+    return res.status(503).json({
+      ok: false,
+      code: 'DB_UNREACHABLE',
+      message:
+        'Unable to reach the Supabase database host. Verify SUPABASE_URL in your deployment settings.',
     });
   }
   console.error('[unhandled-error]', err);

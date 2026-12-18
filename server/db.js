@@ -124,6 +124,28 @@ export function isMissingTableError(err) {
   );
 }
 
+export function isDatabaseConfigError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('supabase is not configured') ||
+    msg.includes('invalid api key') ||
+    msg.includes('no api key found') ||
+    code === 'PGRST301'
+  );
+}
+
+export function isDatabaseConnectionError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  const details = String(err?.details || '').toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    details.includes('enotfound') ||
+    details.includes('econnrefused') ||
+    details.includes('etimedout')
+  );
+}
+
 export function getDbInfo() {
   if (useTestStore) return { driver: 'test-store', persistent: false };
   if (supabase) return { driver: 'supabase', persistent: true };
