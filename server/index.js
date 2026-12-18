@@ -836,13 +836,8 @@ app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
       },
     });
 
-    const frontendUrl = String(
-      process.env.FRONTEND_URL || req.headers.origin || resolvePublicBaseUrl(req)
-    ).replace(/\/+$/, '');
-    const backendUrl = String(process.env.BACKEND_URL || resolvePublicBaseUrl(req)).replace(
-      /\/+$/,
-      ''
-    );
+    const frontendUrl = resolveCheckoutFrontendUrl(req);
+    const backendUrl = resolveCheckoutBackendUrl(req);
 
     const customerDigits = input.mobile.replace(/\D/g, '').slice(-10);
     const expiryIso = new Date(Date.now() + 20 * 60 * 1000).toISOString();
@@ -1645,12 +1640,66 @@ function escapeXml(value) {
     .replace(/'/g, '&apos;');
 }
 
-function resolvePublicBaseUrl(req) {
-  if (process.env.PUBLIC_SITE_URL) {
-    return process.env.PUBLIC_SITE_URL.replace(/\/+$/, '');
+function isLocalhostUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return /localhost|127\.0\.0\.1/i.test(String(rawUrl));
   }
-  const host = req.get('host');
-  return host ? `${req.protocol}://${host}` : 'https://sarvam2027.easacollege.com';
+}
+
+function resolveRequestOrigin(req) {
+  const xfHost = String(req.headers['x-forwarded-host'] || '')
+    .split(',')[0]
+    .trim();
+  const host = xfHost || String(req.get('host') || '').trim();
+  if (!host) return '';
+  const xfProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = xfProto === 'https' || xfProto === 'http' ? xfProto : req.protocol || 'https';
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function resolvePublicBaseUrl(req) {
+  const requestOrigin = resolveRequestOrigin(req);
+  const envPublic = String(process.env.PUBLIC_SITE_URL || '').trim().replace(/\/+$/, '');
+  if (envPublic && !(isLocalhostUrl(envPublic) && requestOrigin && !isLocalhostUrl(requestOrigin))) {
+    return envPublic;
+  }
+  return requestOrigin || 'https://sarvam2027.easacollege.com';
+}
+
+function resolveCheckoutFrontendUrl(req) {
+  const headerOrigin = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+  const requestOrigin = resolveRequestOrigin(req);
+  const envFrontend = String(process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
+
+  // Keep the participant on the exact site origin where they initiated checkout
+  if (headerOrigin && headerOrigin !== 'null' && /^https?:\/\//i.test(headerOrigin)) {
+    return headerOrigin;
+  }
+  if (envFrontend && !(isLocalhostUrl(envFrontend) && requestOrigin && !isLocalhostUrl(requestOrigin))) {
+    return envFrontend;
+  }
+  return resolvePublicBaseUrl(req);
+}
+
+function resolveCheckoutBackendUrl(req) {
+  const requestOrigin = resolveRequestOrigin(req);
+  const envBackend = String(process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
+  if (envBackend && !(isLocalhostUrl(envBackend) && requestOrigin && !isLocalhostUrl(requestOrigin))) {
+    return envBackend;
+  }
+  return resolvePublicBaseUrl(req);
 }
 
 app.get('/sitemap.xml', async (req, res) => {
