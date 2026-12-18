@@ -403,30 +403,60 @@ async function main() {
       pass('Session Token-Version Revocation', 'Old HMAC cookies invalidated immediately across all LB workers');
     }
 
-    // 11. Legitimate Student Registration Still Succeeds (Zero False Positives)
+    // 11. Legitimate Traffic Compatibility + Payment Bypass & Webhook Signature Guards
     {
-      const eventsRes = await rawHttpRequest({ port: testPort, reqPath: '/api/events' });
-      const soloEv = eventsRes.json.events.find((e) => !e.isTeam) || eventsRes.json.events[0];
-      const regRes = await rawHttpRequest({
+      const inqRes = await rawHttpRequest({
+        port: testPort,
+        method: 'POST',
+        reqPath: '/api/inquiries',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Ananya Krishnan',
+          email: 'ananya.valid@example.edu',
+          organization: 'EASA College of Engineering and Technology',
+          topic: 'General Query',
+          message: 'Checking legitimate inquiry submission compatibility with WAF.',
+        }),
+      });
+      assert.equal(inqRes.status, 201);
+
+      // Direct unverified pass bypass MUST be rejected with 402
+      const bypassRes = await rawHttpRequest({
         port: testPort,
         method: 'POST',
         reqPath: '/api/registrations',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          studentName: 'Ananya Krishnan',
+          studentName: 'Bypass Attempt',
           collegeName: 'EASA College of Engineering and Technology',
           department: 'ECE',
           yearOfStudy: 'II Year',
-          email: 'ananya.valid@example.edu',
+          email: 'bypass@example.edu',
           mobile: '9840012345',
-          eventId: soloEv.id,
-          paymentMethod: soloEv.paymentRequired ? 'UPI' : 'Not Required',
-          paymentReference: soloEv.paymentRequired ? 'UPI123456' : '',
+          eventId: 'solo-dance',
           acceptedGuidelines: true,
         }),
       });
-      assert.equal(regRes.status, 201);
-      pass('Legitimate Traffic Compatibility', 'Real student registration succeeded (201) with zero false positives');
+      assert.equal(bypassRes.status, 402);
+
+      // Forged webhook signature MUST be rejected with 401
+      const forgedWebhook = await rawHttpRequest({
+        port: testPort,
+        method: 'POST',
+        reqPath: '/api/payments/webhook',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-timestamp': String(Date.now()),
+          'x-webhook-signature': 'invalid-hmac-signature',
+        },
+        body: JSON.stringify({ type: 'PAYMENT_SUCCESS_WEBHOOK', data: { order: { order_id: 'SARVAM27-ORDER-FAKE' } } }),
+      });
+      assert.equal(forgedWebhook.status, 401);
+
+      pass(
+        'Legitimate Traffic & Payment Guards',
+        'Valid inquiry (201), blocked unverified bypass (402), rejected forged webhook (401)'
+      );
     }
 
     // 12. Persistent Brute-Force Login Lockout (5 fails -> 429 ACCOUNT_LOCKED)

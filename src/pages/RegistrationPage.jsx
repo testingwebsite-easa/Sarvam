@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+import { load as loadCashfreeSdk } from '@cashfreepayments/cashfree-js';
 import {
   UserCheck,
   Sparkles,
@@ -15,22 +16,31 @@ import {
   ArrowLeft,
   Download,
   RefreshCw,
-  Clock,
-  Copy,
   Check,
-  QrCode,
-  Building2,
-  Landmark,
+  Lock,
+  Receipt,
+  Search,
+  ShoppingBag,
   X,
+  Loader2,
+  Wallet,
+  QrCode,
+  Landmark,
 } from 'lucide-react';
 import { useFestivalData } from '../context/FestivalDataContext';
-import { festivalConfig } from '../config/festivalConfig';
-import { checkRegistrationDuplicate, submitRegistration } from '../utils/api';
+import { eventCategories } from '../config/eventsData';
+import {
+  checkRegistrationDuplicate,
+  createPaymentOrder,
+  fetchPaymentConfig,
+  fetchPaymentOrderStatus,
+  verifyCashfreePayment,
+} from '../utils/api';
 import {
   downloadAllFestivalPassesPdf,
   downloadFestivalPassPdf,
+  downloadPaymentReceiptPdf,
   generatePassQrDataUrl,
-  generateUpiQrDataUrl,
 } from '../utils/passPdf';
 import RouteMeta from '../components/common/RouteMeta';
 import PageTransition from '../components/layout/PageTransition';
@@ -38,52 +48,21 @@ import SplitText from '../components/common/SplitText';
 import MagneticButton from '../components/common/MagneticButton';
 
 const YEARS = ['I Year', 'II Year', 'III Year', 'IV Year', 'V Year', 'PG / Masters'];
+const DRAFT_STORAGE_KEY = 'sarvam27_cashfree_draft_v1';
 
 const STEPS = [
   { id: 1, title: 'Participant', icon: UserCheck },
-  { id: 2, title: 'Events & Squads', icon: Sparkles },
-  { id: 3, title: 'Verify Details', icon: ShieldCheck },
-  { id: 4, title: 'Payment Session', icon: CreditCard },
-  { id: 5, title: 'Event Passes', icon: Ticket },
+  { id: 2, title: 'Events Cart', icon: Sparkles },
+  { id: 3, title: 'Order Summary', icon: ShieldCheck },
+  { id: 4, title: 'Cashfree Pay', icon: CreditCard },
+  { id: 5, title: 'Confirmed', icon: Ticket },
 ];
 
-const PAYMENT_MODES = [
-  {
-    id: 'UPI',
-    label: 'UPI / QR Pay',
-    sub: 'Scan QR or enter UTR ID',
-    icon: QrCode,
-  },
-  {
-    id: 'Card',
-    label: 'Debit / Credit Card',
-    sub: 'Gateway session checkout',
-    icon: CreditCard,
-  },
-  {
-    id: 'NetBanking',
-    label: 'NetBanking',
-    sub: 'Bank transfer session',
-    icon: Landmark,
-  },
-  {
-    id: 'Desk Verification',
-    label: 'On-Campus Desk',
-    sub: 'Verify / pay at atrium counter',
-    icon: Building2,
-  },
-];
-
-function createPaymentSessionId() {
-  const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
-  return `PAY27-${rand}`;
-}
-
-function formatCountdown(seconds) {
-  const safe = Math.max(0, Number(seconds) || 0);
-  const mins = String(Math.floor(safe / 60)).padStart(2, '0');
-  const secs = String(safe % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
+function makeIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `IDEMP-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function buildInitialTeamEntry(ev, existing) {
@@ -101,18 +80,50 @@ function buildInitialTeamEntry(ev, existing) {
   };
 }
 
+function readSavedDraft() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(DRAFT_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedDraft(data) {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
 export default function RegistrationPage() {
   const prefersReduced = useReducedMotion();
-  const { events: eventsList, eventsById } = useFestivalData();
-  const [searchParams] = useSearchParams();
+  const { events: eventsList, eventsById, refreshCatalog } = useFestivalData();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryEvent = searchParams.get('event');
+  const urlOrderId = searchParams.get('order_id');
 
-  const initialEventId =
-    queryEvent && eventsById.has(queryEvent) ? queryEvent : eventsList[0].id;
+  const savedDraft = useMemo(() => readSavedDraft(), []);
 
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(() => {
+    if (urlOrderId) return 4;
+    const savedStep = Number(savedDraft?.step || 1);
+    return savedStep >= 1 && savedStep <= 4 ? savedStep : 1;
+  });
+
   const [form, setForm] = useState(() => {
-    const ev = eventsById.get(initialEventId) || eventsList[0];
+    if (savedDraft?.form) {
+      return savedDraft.form;
+    }
+    const targetEv =
+      queryEvent && eventsById.has(queryEvent)
+        ? eventsById.get(queryEvent)
+        : eventsList.find((e) => e.isActive !== false && Number(e.feeAmount) > 0) || eventsList[0];
+
+    const initialIds = targetEv && targetEv.isActive !== false ? [targetEv.id] : [];
     return {
       studentName: '',
       collegeName: '',
@@ -120,91 +131,230 @@ export default function RegistrationPage() {
       yearOfStudy: 'II Year',
       email: '',
       mobile: '',
-      eventIds: [ev.id],
-      teamByEvent: ev.isTeam ? { [ev.id]: buildInitialTeamEntry(ev) } : {},
-      paymentMethod: ev.paymentRequired ? 'UPI' : 'Desk Verification',
-      paymentReference: '',
+      eventIds: initialIds,
+      teamByEvent:
+        targetEv && targetEv.isTeam ? { [targetEv.id]: buildInitialTeamEntry(targetEv) } : {},
       acceptedGuidelines: false,
     };
   });
+
+  const [eventSearch, setEventSearch] = useState('');
+  const [eventCategoryFilter, setEventCategoryFilter] = useState('All');
 
   const [errors, setErrors] = useState({});
   const [teamErrors, setTeamErrors] = useState({});
   const [duplicateAlert, setDuplicateAlert] = useState(null);
   const [checkingDup, setCheckingDup] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+
+  const [paymentConfig, setPaymentConfig] = useState({ configured: true, mode: 'sandbox' });
+  const [idempotencyKey, setIdempotencyKey] = useState(
+    () => savedDraft?.idempotencyKey || makeIdempotencyKey()
+  );
+  const [activeOrderId, setActiveOrderId] = useState(() => urlOrderId || savedDraft?.activeOrderId || '');
+  const [creatingOrder, setCreatingOrder] = useState(false);
+  const [verifyingPayment, setVerifyingPayment] = useState(Boolean(urlOrderId));
+  const [paymentState, setPaymentState] = useState(() => ({
+    status: urlOrderId ? 'PENDING' : 'IDLE',
+    orderId: urlOrderId || savedDraft?.activeOrderId || '',
+    message: '',
+  }));
   const [submitError, setSubmitError] = useState('');
 
-  // Confirmed multi-event passes (separate pass & QR per event)
+  // Authoritative confirmed state (Step 5 ONLY opens when verified PAID + CONFIRMED)
+  const [confirmedOrder, setConfirmedOrder] = useState(null);
+  const [confirmedReceipt, setConfirmedReceipt] = useState(null);
   const [confirmedPasses, setConfirmedPasses] = useState([]);
-  const [confirmedBundleCode, setConfirmedBundleCode] = useState(null);
   const [passQrMap, setPassQrMap] = useState({});
   const [downloadingKey, setDownloadingKey] = useState('');
 
-  // Payment session state
-  const [paymentSessionId, setPaymentSessionId] = useState(() => createPaymentSessionId());
-  const [sessionSecondsLeft, setSessionSecondsLeft] = useState(
-    festivalConfig.payment.sessionDurationSeconds
-  );
-  const [upiQrDataUrl, setUpiQrDataUrl] = useState('');
-  const [copiedUpi, setCopiedUpi] = useState(false);
-  const [selectedBank, setSelectedBank] = useState('SBI / Nationalized Bank');
-  const [gatewayAuthorized, setGatewayAuthorized] = useState(false);
+  const pollTimerRef = useRef(null);
+  const pollCountRef = useRef(0);
 
   const selectedEvents = useMemo(
     () => form.eventIds.map((id) => eventsById.get(id)).filter(Boolean),
     [form.eventIds, eventsById]
   );
 
-  // One-time fee calculation across all selected events
-  const oneTimeFeeAmount = useMemo(
-    () => Math.max(0, ...selectedEvents.map((ev) => Number(ev.feeAmount || 0))),
+  // Live summed cart pricing across all selected events
+  const totalPayableAmount = useMemo(
+    () =>
+      selectedEvents.reduce((sum, ev) => {
+        const fee = Number(ev.feeAmount || 0);
+        return sum + (fee > 0 ? fee : 0);
+      }, 0),
     [selectedEvents]
   );
 
-  const isPaidFeeActive = useMemo(
-    () => selectedEvents.some((ev) => ev.paymentRequired && Number(ev.feeAmount) > 0),
-    [selectedEvents]
-  );
+  const filteredCatalogEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    return eventsList.filter((ev) => {
+      if (eventCategoryFilter !== 'All' && ev.category !== eventCategoryFilter) return false;
+      if (!q) return true;
+      return [ev.title, ev.category, ev.description, ev.participationType].some((v) =>
+        String(v || '').toLowerCase().includes(q)
+      );
+    });
+  }, [eventsList, eventCategoryFilter, eventSearch]);
 
-  const feeDisplayLabel = useMemo(() => {
-    if (oneTimeFeeAmount > 0) return `₹${oneTimeFeeAmount}`;
-    return (
-      selectedEvents.find((ev) => ev.feeDisplay && ev.feeDisplay !== 'To Be Announced')
-        ?.feeDisplay || 'To Be Announced'
-    );
-  }, [oneTimeFeeAmount, selectedEvents]);
-
-  // Sync URL query param if user arrives from Event Details CTA
+  // Persist draft cleanly across payment redirects & refreshes
   useEffect(() => {
-    if (queryEvent && eventsById.has(queryEvent)) {
+    if (step < 5) {
+      writeSavedDraft({
+        step,
+        form,
+        idempotencyKey,
+        activeOrderId,
+      });
+    }
+  }, [step, form, idempotencyKey, activeOrderId]);
+
+  useEffect(() => {
+    fetchPaymentConfig()
+      .then((res) => {
+        if (res?.ok) {
+          setPaymentConfig({ configured: Boolean(res.configured), mode: res.mode || 'sandbox' });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Pre-select event when landing from /events/:slug CTA
+  useEffect(() => {
+    if (queryEvent && eventsById.has(queryEvent) && !urlOrderId) {
       const targetEv = eventsById.get(queryEvent);
+      if (targetEv.isActive === false || targetEv.slotsRemaining === 0) return;
       setForm((prev) => {
-        const nextIds = prev.eventIds.includes(queryEvent)
-          ? prev.eventIds
-          : [...prev.eventIds, queryEvent];
+        if (prev.eventIds.includes(queryEvent)) return prev;
         return {
           ...prev,
-          eventIds: nextIds,
+          eventIds: [...prev.eventIds, queryEvent],
           teamByEvent: {
             ...prev.teamByEvent,
             ...(targetEv.isTeam
               ? { [queryEvent]: buildInitialTeamEntry(targetEv, prev.teamByEvent[queryEvent]) }
               : {}),
           },
-          paymentMethod: targetEv.paymentRequired ? 'UPI' : prev.paymentMethod,
         };
       });
     }
-  }, [queryEvent, eventsById]);
+  }, [queryEvent, eventsById, urlOrderId]);
 
-  // Live backend duplicate prevention pre-check across all selected events
+  // Server-backed verification handler for Cashfree return & pending polling
+  const verifyOrderWithBackend = useCallback(
+    async (orderIdToCheck, { usePostVerify = false } = {}) => {
+      if (!orderIdToCheck) return;
+      setVerifyingPayment(true);
+      setSubmitError('');
+
+      try {
+        const res = usePostVerify
+          ? await verifyCashfreePayment(orderIdToCheck)
+          : await fetchPaymentOrderStatus(orderIdToCheck);
+
+        if (
+          res.verified &&
+          res.paymentStatus === 'PAID' &&
+          res.registrationStatus === 'CONFIRMED' &&
+          Array.isArray(res.passes) &&
+          res.passes.length > 0
+        ) {
+          setConfirmedOrder({
+            orderId: res.orderId,
+            registrationId: res.registrationId,
+            amount: res.amount,
+            paymentStatus: res.paymentStatus,
+            registrationStatus: res.registrationStatus,
+          });
+          setConfirmedReceipt(res.receipt || null);
+          setConfirmedPasses(res.passes);
+          setPaymentState({
+            status: 'PAID',
+            orderId: res.orderId,
+            message: 'Payment verified and registration confirmed.',
+          });
+          setStep(5);
+          if (typeof window !== 'undefined') {
+            sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+          }
+          refreshCatalog();
+          return 'PAID';
+        }
+
+        const nextStatus = res.paymentStatus || 'PENDING';
+        setPaymentState({
+          status: nextStatus,
+          orderId: res.orderId || orderIdToCheck,
+          message:
+            res.message ||
+            (nextStatus === 'PENDING'
+              ? 'Awaiting final confirmation from Cashfree...'
+              : 'Payment was not completed. Retry securely with Cashfree.'),
+        });
+        setStep(4);
+        return nextStatus;
+      } catch (err) {
+        setPaymentState({
+          status: 'FAILED',
+          orderId: orderIdToCheck,
+          message: err.message || 'Unable to verify payment status.',
+        });
+        setSubmitError(err.message || 'Payment verification failed.');
+        setStep(4);
+        return 'ERROR';
+      } finally {
+        setVerifyingPayment(false);
+      }
+    },
+    [refreshCatalog]
+  );
+
+  // Auto-verify when Cashfree redirects back to /registration?order_id=...
   useEffect(() => {
+    if (!urlOrderId) return;
+    setActiveOrderId(urlOrderId);
+    verifyOrderWithBackend(urlOrderId, { usePostVerify: true });
+  }, [urlOrderId, verifyOrderWithBackend]);
+
+  // Periodic background poll when order paymentStatus === 'PENDING'
+  useEffect(() => {
+    if (step !== 4 || paymentState.status !== 'PENDING' || !activeOrderId) {
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+      return undefined;
+    }
+
+    if (pollCountRef.current >= 10) return undefined;
+
+    pollTimerRef.current = setTimeout(async () => {
+      pollCountRef.current += 1;
+      await verifyOrderWithBackend(activeOrderId, { usePostVerify: false });
+    }, 3500);
+
+    return () => {
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    };
+  }, [step, paymentState.status, activeOrderId, verifyOrderWithBackend]);
+
+  // Guard: forbid direct access to Step 5 without verified server confirmation
+  useEffect(() => {
+    if (
+      step === 5 &&
+      (!confirmedOrder ||
+        confirmedOrder.paymentStatus !== 'PAID' ||
+        confirmedOrder.registrationStatus !== 'CONFIRMED' ||
+        confirmedPasses.length === 0)
+    ) {
+      setStep(activeOrderId ? 4 : 1);
+    }
+  }, [step, confirmedOrder, confirmedPasses.length, activeOrderId]);
+
+  // Live duplicate registration pre-check across selected events
+  useEffect(() => {
+    if (step >= 5) return undefined;
     const emailClean = form.email.trim();
     const digits = form.mobile.replace(/\D/g, '');
     if (form.eventIds.length === 0 || (!emailClean.includes('@') && digits.length < 10)) {
       setDuplicateAlert(null);
-      return;
+      return undefined;
     }
 
     const timer = setTimeout(async () => {
@@ -217,7 +367,7 @@ export default function RegistrationPage() {
         });
         setDuplicateAlert(res.duplicate ? res.message : null);
       } catch {
-        // Authoritative backend constraint remains enforced on submit
+        // Server enforces duplicates authoritatively on create-order too
       } finally {
         setCheckingDup(false);
       }
@@ -226,41 +376,11 @@ export default function RegistrationPage() {
     return () => clearTimeout(timer);
   }, [step, form.eventIds, form.email, form.mobile]);
 
-  // Payment session countdown timer while on Step 4
-  useEffect(() => {
-    if (step !== 4) return undefined;
-    const interval = setInterval(() => {
-      setSessionSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [step]);
-
-  // Generate UPI QR code when entering Payment Session
-  useEffect(() => {
-    if (step !== 4) return;
-    let active = true;
-    generateUpiQrDataUrl({
-      upiId: festivalConfig.payment.upiId,
-      payeeName: festivalConfig.payment.payeeName,
-      amount: oneTimeFeeAmount,
-      note: `SARVAM27 ${selectedEvents.length} Event(s) (${paymentSessionId})`,
-    })
-      .then((url) => {
-        if (active) setUpiQrDataUrl(url);
-      })
-      .catch(() => {
-        if (active) setUpiQrDataUrl('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [step, oneTimeFeeAmount, selectedEvents.length, paymentSessionId]);
-
-  // Generate a SEPARATE scannable QR code for each confirmed event pass
+  // Generate separate scannable QR code per confirmed event pass
   useEffect(() => {
     if (!confirmedPasses.length) {
       setPassQrMap({});
-      return;
+      return undefined;
     }
     let active = true;
     Promise.all(
@@ -280,47 +400,49 @@ export default function RegistrationPage() {
     };
   }, [confirmedPasses]);
 
-  const startFreshPaymentSession = () => {
-    setPaymentSessionId(createPaymentSessionId());
-    setSessionSecondsLeft(festivalConfig.payment.sessionDurationSeconds);
-    setGatewayAuthorized(false);
-    setSubmitError('');
+  const invalidatePendingOrderDraft = () => {
+    setIdempotencyKey(makeIdempotencyKey());
+    setActiveOrderId('');
+    setPaymentState({ status: 'IDLE', orderId: '', message: '' });
   };
 
   const updateField = (key, value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setErrors((prev) => ({ ...prev, [key]: '' }));
     setSubmitError('');
+    if (['studentName', 'email', 'mobile', 'collegeName', 'department'].includes(key)) {
+      invalidatePendingOrderDraft();
+    }
   };
 
   const toggleSelectEvent = (eventId) => {
     const ev = eventsById.get(eventId);
     if (!ev) return;
 
+    const alreadySelected = form.eventIds.includes(eventId);
+    if (!alreadySelected) {
+      if (ev.isActive === false) return;
+      if (typeof ev.slotsRemaining === 'number' && ev.slotsRemaining <= 0) return;
+    }
+
     setForm((prev) => {
-      const exists = prev.eventIds.includes(eventId);
-      const nextIds = exists
+      const nextIds = alreadySelected
         ? prev.eventIds.filter((id) => id !== eventId)
         : [...prev.eventIds, eventId];
 
       const nextTeamByEvent = { ...prev.teamByEvent };
-      if (!exists && ev.isTeam && !nextTeamByEvent[eventId]) {
+      if (!alreadySelected && ev.isTeam && !nextTeamByEvent[eventId]) {
         nextTeamByEvent[eventId] = buildInitialTeamEntry(ev);
       }
-
-      const nextPaid = nextIds.some((id) => {
-        const item = eventsById.get(id);
-        return item?.paymentRequired && Number(item?.feeAmount) > 0;
-      });
 
       return {
         ...prev,
         eventIds: nextIds,
         teamByEvent: nextTeamByEvent,
-        paymentMethod: nextPaid ? 'UPI' : prev.paymentMethod,
       };
     });
 
+    invalidatePendingOrderDraft();
     setErrors((prev) => ({ ...prev, eventId: '' }));
     setTeamErrors((prev) => {
       const copy = { ...prev };
@@ -401,7 +523,7 @@ export default function RegistrationPage() {
     }));
   };
 
-  const validateStep1 = () => {
+  const validateStep1 = (applyState = true) => {
     const nextErrors = {};
     if (form.studentName.trim().length < 2) {
       nextErrors.studentName = 'Enter your full name (at least 2 characters).';
@@ -419,18 +541,28 @@ export default function RegistrationPage() {
     if (digits.length < 10 || digits.length > 13) {
       nextErrors.mobile = 'Enter a valid 10-digit mobile number.';
     }
-    setErrors(nextErrors);
+    if (applyState) setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
   };
 
-  const validateStep2 = () => {
+  const validateStep2 = (applyState = true) => {
     const nextErrors = {};
     const nextTeamErrors = {};
 
     if (selectedEvents.length === 0) {
-      nextErrors.eventId = 'Select at least one event to continue.';
+      nextErrors.eventId = 'Select at least one paid event to continue.';
+    } else if (totalPayableAmount <= 0) {
+      nextErrors.eventId = 'Select at least one event with an active registration fee.';
     } else {
       for (const ev of selectedEvents) {
+        if (ev.isActive === false) {
+          nextErrors.eventId = `${ev.title} registration is currently closed.`;
+          break;
+        }
+        if (typeof ev.slotsRemaining === 'number' && ev.slotsRemaining <= 0) {
+          nextErrors.eventId = `${ev.title} is currently sold out.`;
+          break;
+        }
         if (!ev.isTeam) continue;
         const entry = form.teamByEvent[ev.id] || { teamName: '', teamMembers: [] };
         const filledMembers = (entry.teamMembers || []).filter((m) => m.name.trim().length >= 2);
@@ -454,93 +586,73 @@ export default function RegistrationPage() {
       }
     }
 
-    if (duplicateAlert) {
+    if (duplicateAlert && !nextErrors.eventId) {
       nextErrors.eventId = duplicateAlert;
     }
 
-    setErrors(nextErrors);
-    setTeamErrors(nextTeamErrors);
+    if (applyState) {
+      setErrors(nextErrors);
+      setTeamErrors(nextTeamErrors);
+    }
     return Object.keys(nextErrors).length === 0 && Object.keys(nextTeamErrors).length === 0;
   };
 
-  const validateStep3 = () => {
+  const validateStep3 = (applyState = true) => {
     const nextErrors = {};
     if (!form.acceptedGuidelines) {
       nextErrors.acceptedGuidelines = 'Please confirm acceptance of the festival guidelines.';
     }
-    setErrors(nextErrors);
+    if (applyState) setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
   };
+
+  const isReadyToPay = useMemo(() => {
+    return (
+      selectedEvents.length > 0 &&
+      totalPayableAmount > 0 &&
+      !duplicateAlert &&
+      form.acceptedGuidelines &&
+      form.studentName.trim().length >= 2 &&
+      form.collegeName.trim().length >= 3 &&
+      form.department.trim().length >= 2 &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim()) &&
+      form.mobile.replace(/\D/g, '').length >= 10
+    );
+  }, [selectedEvents.length, totalPayableAmount, duplicateAlert, form]);
 
   const handleNext = () => {
     if (step === 1 && validateStep1()) setStep(2);
     else if (step === 2 && validateStep2()) setStep(3);
-    else if (step === 3 && validateStep3()) {
-      startFreshPaymentSession();
-      setStep(4);
-    }
+    else if (step === 3 && validateStep3()) setStep(4);
   };
 
-  const handleSelectPaymentMode = (modeId) => {
-    updateField('paymentMethod', modeId);
-    setGatewayAuthorized(false);
-    setErrors((prev) => ({ ...prev, paymentReference: '' }));
-    if (modeId === 'Desk Verification') {
-      updateField('paymentReference', '');
-    }
-  };
-
-  const handleAuthorizeCheckoutSession = () => {
-    const prefix = form.paymentMethod === 'Card' ? 'CARD' : 'NB';
-    const token = `${prefix}-${paymentSessionId.replace('PAY27-', '')}`;
-    updateField('paymentReference', token);
-    setGatewayAuthorized(true);
-  };
-
-  const handleCopyUpi = async () => {
-    try {
-      await navigator.clipboard.writeText(festivalConfig.payment.upiId);
-      setCopiedUpi(true);
-      setTimeout(() => setCopiedUpi(false), 1800);
-    } catch {
-      // Clipboard blocked in restricted context
-    }
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    const nextErrors = {};
-
-    if (sessionSecondsLeft <= 0) {
-      setSubmitError('Payment session expired. Refresh the payment session to continue.');
+  const handlePayWithCashfree = async ({ forceFreshRetry = false } = {}) => {
+    if (creatingOrder || verifyingPayment) return;
+    if (!validateStep1() || !validateStep2() || !validateStep3()) {
       return;
     }
 
-    const electronicModeSelected = ['UPI', 'Card', 'NetBanking'].includes(form.paymentMethod);
-
-    if ((isPaidFeeActive || electronicModeSelected) && form.paymentReference.trim().length < 6) {
-      nextErrors.paymentReference =
-        form.paymentMethod === 'UPI'
-          ? 'Enter your UPI / UTR transaction reference ID (min 6 characters).'
-          : form.paymentMethod === 'Desk Verification'
-          ? 'Enter your On-Campus Desk receipt reference ID (min 6 characters).'
-          : 'Complete checkout authorization or enter your transaction reference ID (min 6 characters).';
-    }
-
-    if (!form.acceptedGuidelines) {
-      nextErrors.acceptedGuidelines = 'Please confirm acceptance of the festival guidelines.';
-      setStep(3);
-    }
-
-    if (Object.keys(nextErrors).length > 0) {
-      setErrors(nextErrors);
-      return;
-    }
-
-    setSubmitting(true);
+    setCreatingOrder(true);
     setSubmitError('');
 
     try {
+      // Prevent duplicate charges by checking existing pending order before creating a new one
+      if (!forceFreshRetry && activeOrderId && paymentState.status === 'PENDING') {
+        const latestStatus = await verifyOrderWithBackend(activeOrderId, { usePostVerify: true });
+        if (latestStatus === 'PAID') {
+          return;
+        }
+      }
+
+      const activeKey = forceFreshRetry ? makeIdempotencyKey() : idempotencyKey;
+      if (forceFreshRetry) {
+        setIdempotencyKey(activeKey);
+        setActiveOrderId('');
+        if (urlOrderId) {
+          setSearchParams({}, { replace: true });
+        }
+      }
+
       const payload = {
         studentName: form.studentName,
         collegeName: form.collegeName,
@@ -558,49 +670,66 @@ export default function RegistrationPage() {
               : [],
           };
         }),
-        paymentMethod: form.paymentMethod,
-        paymentReference: form.paymentReference,
         acceptedGuidelines: form.acceptedGuidelines,
+        idempotencyKey: activeKey,
       };
 
-      const res = await submitRegistration(payload);
-      const passes =
-        Array.isArray(res.registrations) && res.registrations.length > 0
-          ? res.registrations
-          : res.registration
-          ? [res.registration]
-          : [];
-      setConfirmedPasses(passes);
-      setConfirmedBundleCode(res.bundleCode || null);
-      setStep(5);
+      const orderRes = await createPaymentOrder(payload);
+      setActiveOrderId(orderRes.orderId);
+      setPaymentState({
+        status: 'PENDING',
+        orderId: orderRes.orderId,
+        message: 'Opening Cashfree secure hosted checkout...',
+      });
+
+      writeSavedDraft({
+        step: 4,
+        form,
+        idempotencyKey: activeKey,
+        activeOrderId: orderRes.orderId,
+      });
+
+      const cashfree = await loadCashfreeSdk({
+        mode: orderRes.mode || paymentConfig.mode || 'sandbox',
+      });
+
+      const checkoutResult = await cashfree.checkout({
+        paymentSessionId: orderRes.paymentSessionId,
+        redirectTarget: '_self',
+      });
+
+      if (checkoutResult?.error) {
+        setPaymentState({
+          status: 'FAILED',
+          orderId: orderRes.orderId,
+          message:
+            checkoutResult.error.message ||
+            'Cashfree Checkout encountered an error before completion.',
+        });
+        setSubmitError(checkoutResult.error.message || 'Unable to complete Cashfree checkout.');
+      }
     } catch (err) {
       if (err.fieldErrors) {
         setErrors(err.fieldErrors);
-        if (
-          err.fieldErrors.studentName ||
-          err.fieldErrors.collegeName ||
-          err.fieldErrors.department ||
-          err.fieldErrors.email ||
-          err.fieldErrors.mobile
-        ) {
-          setStep(1);
-        } else if (
-          err.fieldErrors.eventId ||
-          err.fieldErrors.events ||
-          err.fieldErrors.teamName ||
-          err.fieldErrors.teamMembers
-        ) {
-          setStep(2);
-        } else if (err.fieldErrors.acceptedGuidelines) {
-          setStep(3);
-        }
       }
       if (err.code === 'DUPLICATE_REGISTRATION') {
         setDuplicateAlert(err.message);
       }
-      setSubmitError(err.message || 'Registration failed. Please inspect your inputs.');
+      setSubmitError(err.message || 'Could not start Cashfree payment session.');
     } finally {
-      setSubmitting(false);
+      setCreatingOrder(false);
+    }
+  };
+
+  const handleDownloadReceipt = async () => {
+    if (!confirmedReceipt || downloadingKey) return;
+    setDownloadingKey('RECEIPT');
+    try {
+      await downloadPaymentReceiptPdf(confirmedReceipt);
+    } catch (err) {
+      setSubmitError(err?.message || 'Unable to generate payment receipt PDF.');
+    } finally {
+      setDownloadingKey('');
     }
   };
 
@@ -610,7 +739,7 @@ export default function RegistrationPage() {
     try {
       await downloadFestivalPassPdf(pass);
     } catch (err) {
-      setSubmitError(err?.message || 'Unable to generate PDF pass. Please try again.');
+      setSubmitError(err?.message || 'Unable to generate PDF pass.');
     } finally {
       setDownloadingKey('');
     }
@@ -620,54 +749,69 @@ export default function RegistrationPage() {
     if (!confirmedPasses.length || downloadingKey) return;
     setDownloadingKey('ALL');
     try {
-      await downloadAllFestivalPassesPdf(confirmedPasses, confirmedBundleCode);
+      await downloadAllFestivalPassesPdf(confirmedPasses, confirmedOrder?.registrationId || '');
     } catch (err) {
-      setSubmitError(err?.message || 'Unable to generate combined PDF passes. Please try again.');
+      setSubmitError(err?.message || 'Unable to generate combined PDF passes.');
     } finally {
       setDownloadingKey('');
     }
   };
 
   const registerMoreEvents = () => {
+    setConfirmedOrder(null);
+    setConfirmedReceipt(null);
     setConfirmedPasses([]);
-    setConfirmedBundleCode(null);
     setPassQrMap({});
     setSubmitError('');
     setErrors({});
     setTeamErrors({});
-    setGatewayAuthorized(false);
+    setActiveOrderId('');
+    setPaymentState({ status: 'IDLE', orderId: '', message: '' });
+    setIdempotencyKey(makeIdempotencyKey());
+    setSearchParams({}, { replace: true });
     setForm((prev) => ({
       ...prev,
       eventIds: [],
       teamByEvent: {},
-      paymentMethod: 'Desk Verification',
-      paymentReference: '',
       acceptedGuidelines: false,
     }));
     setStep(2);
   };
 
+  const primaryCartAction = () => {
+    if (step === 1) handleNext();
+    else if (step === 2) handleNext();
+    else if (step === 3) handleNext();
+    else if (step === 4) {
+      handlePayWithCashfree({
+        forceFreshRetry: ['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status),
+      });
+    }
+  };
+
   return (
     <PageTransition>
       <RouteMeta
-        title="Online Registration & PDF Stage Pass"
-        description="Register for one or multiple SARVAM 2027 events at EASA College of Engineering and Technology (Autonomous), Coimbatore with a single one-time fee and separate QR check-in passes."
+        title="Multi-Event Registration & Cashfree Payment"
+        description="Select multiple SARVAM 2027 events at EASA College of Engineering and Technology, pay once securely via Cashfree Payments (UPI, Cards, NetBanking), and download your verified receipt and QR passes."
         keywords={[
           'SARVAM 2027 registration',
-          'Coimbatore college fest multi-event pass',
+          'Cashfree college fest payment',
           'EASA College event pass download',
         ]}
       />
 
-      <div className="relative z-10 pt-28 pb-24 sm:pt-36">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-8">
-          <div className="mb-10 flex flex-col gap-4 border-b border-[#FFF4E4]/15 pb-8 sm:flex-row sm:items-end sm:justify-between">
+      <div className="relative z-10 pt-28 pb-32 sm:pt-36 lg:pb-24">
+        <div className="mx-auto max-w-[1320px] px-4 sm:px-8">
+          {/* Top Header */}
+          <div className="mb-8 flex flex-col gap-4 border-b border-[#A855F7]/25 pb-7 sm:flex-row sm:items-end sm:justify-between">
             <div>
-              <span className="font-mono-tech text-xs font-semibold tracking-[0.22em] text-[#D7FF3F] uppercase">
-                Multi-Event Pass Portal · Pay Once · Separate QR Per Event
+              <span className="inline-flex items-center gap-2 rounded-full border border-[#A855F7]/40 bg-[#A855F7]/12 px-3 py-1 font-mono-tech text-[11px] font-semibold tracking-[0.18em] text-[#C4B5FD] uppercase">
+                <Lock className="h-3.5 w-3.5 text-[#D7FF3F]" />
+                Multi-Event Cart · Cashfree Verified Checkout
               </span>
               <SplitText
-                text="Claim Your Stage Passes."
+                text="Register & Pay Securely."
                 as="h1"
                 className="font-display mt-3 text-4xl leading-[1.02] font-extrabold tracking-tight text-[#FFF4E4] sm:text-6xl"
               />
@@ -675,14 +819,14 @@ export default function RegistrationPage() {
 
             <Link
               to="/rules"
-              className="inline-flex min-h-[44px] items-center gap-2 border border-[#FFF4E4]/20 bg-[#11111B] px-4 py-2 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase hover:border-[#D7FF3F] hover:text-[#D7FF3F]"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#A855F7]/30 bg-[#120B24]/80 px-4 py-2 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase backdrop-blur-md transition hover:border-[#D7FF3F] hover:text-[#D7FF3F]"
             >
               <ShieldCheck className="h-4 w-4 text-[#D7FF3F]" />
-              <span>Read General Rules</span>
+              <span>Festival Guidelines</span>
             </Link>
           </div>
 
-          {/* Stepper Bar */}
+          {/* 5-Step Progress Indicator */}
           <div
             aria-label="Registration progress"
             className="mb-8 grid grid-cols-2 gap-2 sm:grid-cols-5 sm:gap-3"
@@ -691,1086 +835,1105 @@ export default function RegistrationPage() {
               const Icon = s.icon;
               const active = step === s.id;
               const completed = step > s.id;
+              const clickable = s.id < step && step < 5;
               return (
-                <div
+                <button
                   key={s.id}
-                  className={`flex flex-col items-center gap-1.5 border p-3 text-center transition-colors ${
+                  type="button"
+                  disabled={!clickable}
+                  onClick={() => clickable && setStep(s.id)}
+                  className={`flex flex-col items-center gap-1.5 rounded-xl border p-3 text-center backdrop-blur-md transition-all ${
                     active
-                      ? 'border-[#D7FF3F] bg-[#D7FF3F]/15 text-[#FFF4E4]'
+                      ? 'border-[#D7FF3F] bg-[#D7FF3F]/15 text-[#FFF4E4] shadow-[0_0_24px_rgba(215,255,63,0.16)]'
                       : completed
-                      ? 'border-[#7938FF] bg-[#7938FF]/15 text-[#FFF4E4]'
-                      : 'border-[#FFF4E4]/12 bg-[#11111B] text-[#B6AEBD]'
+                      ? 'cursor-pointer border-[#A855F7]/50 bg-[#7938FF]/18 text-[#FFF4E4] hover:border-[#D7FF3F]'
+                      : 'border-white/10 bg-[#110C21]/70 text-[#B6AEBD]'
                   }`}
                 >
                   <Icon className="h-4 w-4" />
                   <span className="font-mono-tech text-[10px] font-bold tracking-wider uppercase sm:text-[11px]">
                     {s.id}. {s.title}
                   </span>
-                </div>
+                </button>
               );
             })}
           </div>
 
-          {/* Registration Container */}
-          <div className="poster-card p-6 sm:p-10">
-            {submitError && (
-              <div
-                role="alert"
-                className="mb-6 flex items-start gap-3 border border-[#FF287B] bg-[#FF287B]/12 px-4 py-3.5 text-sm text-[#FFF4E4]"
-              >
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#FF287B]" />
-                <div>
-                  <p className="font-bold">Registration Notice</p>
-                  <p className="mt-0.5 text-[#FFF4E4]/85">{submitError}</p>
-                </div>
-              </div>
-            )}
-
-            {duplicateAlert && step < 5 && (
-              <div
-                role="status"
-                className="mb-6 flex items-start gap-3 border border-[#FF641E] bg-[#FF641E]/15 px-4 py-3.5 text-sm text-[#FFF4E4]"
-              >
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#FF641E]" />
-                <div>
-                  <p className="font-bold">Duplicate Entry Prevented</p>
-                  <p className="mt-0.5 text-[#FFF4E4]/85">{duplicateAlert}</p>
-                </div>
-              </div>
-            )}
-
-            <AnimatePresence mode="wait">
-              {step === 1 && (
-                <motion.div
-                  key="step-1"
-                  initial={prefersReduced ? false : { opacity: 0, x: 16 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
-                  transition={{ duration: 0.25 }}
-                  className="space-y-6"
-                >
-                  <div>
-                    <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
-                      Step 01 · Participant Identity
-                    </h2>
-                    <p className="mt-1 text-sm text-[#B6AEBD]">
-                      Enter your academic details matching your institutional student ID card.
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+          {/* Main Responsive Grid: Left Workspace + Right Sticky Cart */}
+          <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
+            {/* LEFT COLUMN: Multi-step Workflow */}
+            <div className={`${step === 5 ? 'lg:col-span-12' : 'lg:col-span-8'}`}>
+              <div className="rounded-2xl border border-[#A855F7]/25 bg-[#120D24]/85 p-6 shadow-[0_24px_60px_rgba(12,4,28,0.6)] backdrop-blur-xl sm:p-9">
+                {submitError && (
+                  <div
+                    role="alert"
+                    className="mb-6 flex items-start gap-3 rounded-xl border border-[#FF287B] bg-[#FF287B]/12 px-4 py-3.5 text-sm text-[#FFF4E4]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#FF287B]" />
                     <div>
-                      <label htmlFor="reg-name" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        Student Full Name *
-                      </label>
-                      <input
-                        id="reg-name"
-                        type="text"
-                        value={form.studentName}
-                        onChange={(e) => updateField('studentName', e.target.value)}
-                        placeholder="e.g., Arjun Karthik"
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                      />
-                      {errors.studentName && (
-                        <p className="mt-1.5 text-xs text-[#FF287B]">{errors.studentName}</p>
-                      )}
-                    </div>
-
-                    <div>
-                      <label htmlFor="reg-college" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        College / Institution Name *
-                      </label>
-                      <input
-                        id="reg-college"
-                        type="text"
-                        value={form.collegeName}
-                        onChange={(e) => updateField('collegeName', e.target.value)}
-                        placeholder="e.g., EASA College of Engineering and Technology"
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                      />
-                      {errors.collegeName && (
-                        <p className="mt-1.5 text-xs text-[#FF287B]">{errors.collegeName}</p>
-                      )}
-                    </div>
-
-                    <div>
-                      <label htmlFor="reg-dept" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        Department *
-                      </label>
-                      <input
-                        id="reg-dept"
-                        type="text"
-                        value={form.department}
-                        onChange={(e) => updateField('department', e.target.value)}
-                        placeholder="e.g., CSE / ECE / Visual Comm"
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                      />
-                      {errors.department && (
-                        <p className="mt-1.5 text-xs text-[#FF287B]">{errors.department}</p>
-                      )}
-                    </div>
-
-                    <div>
-                      <label htmlFor="reg-year" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        Year of Study *
-                      </label>
-                      <select
-                        id="reg-year"
-                        value={form.yearOfStudy}
-                        onChange={(e) => updateField('yearOfStudy', e.target.value)}
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] focus:border-[#D7FF3F] focus:outline-none"
-                      >
-                        {YEARS.map((y) => (
-                          <option key={y} value={y}>
-                            {y}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label htmlFor="reg-email" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        Email Address *
-                      </label>
-                      <input
-                        id="reg-email"
-                        type="email"
-                        value={form.email}
-                        onChange={(e) => updateField('email', e.target.value)}
-                        placeholder="student@college.edu"
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                      />
-                      {errors.email && (
-                        <p className="mt-1.5 text-xs text-[#FF287B]">{errors.email}</p>
-                      )}
-                    </div>
-
-                    <div>
-                      <label htmlFor="reg-mobile" className="mb-1.5 block text-xs font-medium text-[#B6AEBD]">
-                        Mobile Number *
-                      </label>
-                      <input
-                        id="reg-mobile"
-                        type="tel"
-                        value={form.mobile}
-                        onChange={(e) => updateField('mobile', e.target.value)}
-                        placeholder="10-digit WhatsApp / contact number"
-                        className="min-h-[48px] w-full border border-[#FFF4E4]/20 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                      />
-                      {errors.mobile && (
-                        <p className="mt-1.5 text-xs text-[#FF287B]">{errors.mobile}</p>
-                      )}
+                      <p className="font-bold">Registration / Payment Notice</p>
+                      <p className="mt-0.5 text-[#FFF4E4]/85">{submitError}</p>
                     </div>
                   </div>
+                )}
 
-                  <div className="flex justify-end pt-2">
-                    <MagneticButton
-                      type="button"
-                      onClick={handleNext}
-                      className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-7 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase"
+                {duplicateAlert && step < 5 && (
+                  <div
+                    role="status"
+                    className="mb-6 flex items-start gap-3 rounded-xl border border-[#FF641E] bg-[#FF641E]/15 px-4 py-3.5 text-sm text-[#FFF4E4]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#FF641E]" />
+                    <div>
+                      <p className="font-bold">Already Registered</p>
+                      <p className="mt-0.5 text-[#FFF4E4]/85">{duplicateAlert}</p>
+                    </div>
+                  </div>
+                )}
+
+                <AnimatePresence mode="wait">
+                  {/* STEP 1: PARTICIPANT DETAILS */}
+                  {step === 1 && (
+                    <motion.div
+                      key="step-1"
+                      initial={prefersReduced ? false : { opacity: 0, x: 16 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
+                      transition={{ duration: 0.22 }}
+                      className="space-y-6"
                     >
-                      <span>Continue to Event Selection</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </MagneticButton>
-                  </div>
-                </motion.div>
-              )}
+                      <div>
+                        <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
+                          Step 01 · Participant Details
+                        </h2>
+                        <p className="mt-1 text-sm text-[#B6AEBD]">
+                          Enter your college details matching your student ID for your official receipt and passes.
+                        </p>
+                      </div>
 
-              {step === 2 && (
-                <motion.div
-                  key="step-2"
-                  initial={prefersReduced ? false : { opacity: 0, x: 16 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
-                  transition={{ duration: 0.25 }}
-                  className="space-y-6"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
-                        Step 02 · Select Multiple Events &amp; Squads
-                      </h2>
-                      <p className="mt-1 text-sm text-[#B6AEBD]">
-                        Tap to select one or multiple events. You pay{' '}
-                        <span className="font-semibold text-[#D7FF3F]">one single fee</span> for all
-                        events and receive a{' '}
-                        <span className="font-semibold text-[#FFF4E4]">
-                          separate check-in QR pass
-                        </span>{' '}
-                        for each event.
-                      </p>
-                    </div>
-                    {checkingDup && (
-                      <span className="font-mono-tech text-[11px] text-[#D7FF3F]">
-                        Checking availability...
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Selected Events Summary Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 border border-[#D7FF3F]/30 bg-[#09090F] p-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase">
-                        Selected ({selectedEvents.length}):
-                      </span>
-                      {selectedEvents.length === 0 ? (
-                        <span className="text-xs text-[#B6AEBD]">No events selected yet</span>
-                      ) : (
-                        selectedEvents.map((ev) => (
-                          <button
-                            key={ev.id}
-                            type="button"
-                            onClick={() => toggleSelectEvent(ev.id)}
-                            className="inline-flex items-center gap-1.5 border border-[#D7FF3F]/50 bg-[#D7FF3F]/15 px-2.5 py-1 text-xs font-semibold text-[#FFF4E4] hover:border-[#FF287B]"
-                          >
-                            <span>{ev.title}</span>
-                            <X className="h-3 w-3 text-[#D7FF3F]" />
-                          </button>
-                        ))
-                      )}
-                    </div>
-                    <span className="font-mono-tech text-xs text-[#B6AEBD]">
-                      One-Time Fee: <strong className="text-[#D7FF3F]">{feeDisplayLabel}</strong>
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {eventsList.map((ev) => {
-                      const active = form.eventIds.includes(ev.id);
-                      return (
-                        <button
-                          key={ev.id}
-                          type="button"
-                          onClick={() => toggleSelectEvent(ev.id)}
-                          aria-pressed={active}
-                          className={`flex flex-col items-start border p-4 text-left transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D7FF3F] ${
-                            active
-                              ? 'border-[#D7FF3F] bg-[#D7FF3F]/12'
-                              : 'border-[#FFF4E4]/15 bg-[#09090F] hover:border-[#FFF4E4]/35'
-                          }`}
-                        >
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span className="font-display text-base font-bold text-[#FFF4E4]">
-                              {ev.title}
-                            </span>
-                            <span
-                              className={`flex h-5 w-5 shrink-0 items-center justify-center border ${
-                                active
-                                  ? 'border-[#D7FF3F] bg-[#D7FF3F] text-[#09090F]'
-                                  : 'border-[#FFF4E4]/30 text-transparent'
-                              }`}
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                            </span>
-                          </div>
-                          <div className="mt-1.5 flex w-full items-center justify-between gap-2">
-                            <span className="text-xs text-[#B6AEBD]">{ev.participationType}</span>
-                            <span className="font-mono-tech text-[10px] text-[#D7FF3F]">
-                              {ev.scheduleDay}
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {errors.eventId && <p className="text-xs text-[#FF287B]">{errors.eventId}</p>}
-
-                  {/* Per-Event Squad Details for every selected Team Event */}
-                  {selectedEvents
-                    .filter((ev) => ev.isTeam)
-                    .map((ev) => {
-                      const team = form.teamByEvent[ev.id] || buildInitialTeamEntry(ev);
-                      const evErr = teamErrors[ev.id] || {};
-                      return (
-                        <div
-                          key={ev.id}
-                          className="space-y-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5 sm:p-6"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div>
-                              <h3 className="font-display text-lg font-bold text-[#FFF4E4]">
-                                Team Details · {ev.title}
-                              </h3>
-                              <p className="text-xs text-[#B6AEBD]">
-                                Squad size: {ev.minTeamSize}–{ev.maxTeamSize} members (including
-                                Lead: {form.studentName || 'You'}).
-                              </p>
-                            </div>
-
-                            {team.teamMembers.length < ev.maxTeamSize - 1 && (
-                              <button
-                                type="button"
-                                onClick={() => addTeamMemberForEvent(ev)}
-                                className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#D7FF3F] px-3.5 py-1.5 font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
-                              >
-                                <Plus className="h-3.5 w-3.5" />
-                                <span>Add Teammate</span>
-                              </button>
-                            )}
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor={`reg-team-name-${ev.id}`}
-                              className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
-                            >
-                              Team / Crew Name {ev.minTeamSize > 1 ? '*' : '(Optional)'}
-                            </label>
-                            <input
-                              id={`reg-team-name-${ev.id}`}
-                              type="text"
-                              value={team.teamName}
-                              onChange={(e) => updateEventTeamName(ev.id, e.target.value)}
-                              placeholder={`e.g., Neon Pulse (${ev.title})`}
-                              className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                            />
-                            {evErr.teamName && (
-                              <p className="mt-1.5 text-xs text-[#FF287B]">{evErr.teamName}</p>
-                            )}
-                          </div>
-
-                          {team.teamMembers.length > 0 && (
-                            <div className="space-y-2.5">
-                              <p className="font-mono-tech text-[11px] tracking-wider text-[#B6AEBD] uppercase">
-                                Additional Team Members ({team.teamMembers.length})
-                              </p>
-                              {team.teamMembers.map((member, idx) => (
-                                <div
-                                  key={idx}
-                                  className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center"
-                                >
-                                  <input
-                                    type="text"
-                                    aria-label={`${ev.title} Teammate ${idx + 2} Name`}
-                                    value={member.name}
-                                    onChange={(e) =>
-                                      updateTeamMemberForEvent(ev.id, idx, 'name', e.target.value)
-                                    }
-                                    placeholder={`Member #${idx + 2} Full Name`}
-                                    className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-6"
-                                  />
-                                  <input
-                                    type="text"
-                                    aria-label={`${ev.title} Teammate ${idx + 2} Department`}
-                                    value={member.department}
-                                    onChange={(e) =>
-                                      updateTeamMemberForEvent(
-                                        ev.id,
-                                        idx,
-                                        'department',
-                                        e.target.value
-                                      )
-                                    }
-                                    placeholder="Department (optional)"
-                                    className="min-h-[44px] border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none sm:col-span-5"
-                                  />
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove teammate ${idx + 2} from ${ev.title}`}
-                                    disabled={team.teamMembers.length <= ev.minTeamSize - 1}
-                                    onClick={() => removeTeamMemberForEvent(ev, idx)}
-                                    className="flex min-h-[44px] items-center justify-center border border-[#FFF4E4]/15 text-[#B6AEBD] hover:border-[#FF287B] hover:text-[#FF287B] disabled:opacity-30 sm:col-span-1"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {evErr.teamMembers && (
-                            <p className="text-xs text-[#FF287B]">{evErr.teamMembers}</p>
+                      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+                        <div>
+                          <label htmlFor="reg-name" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            Student Full Name *
+                          </label>
+                          <input
+                            id="reg-name"
+                            type="text"
+                            value={form.studentName}
+                            onChange={(e) => updateField('studentName', e.target.value)}
+                            placeholder="e.g., Arjun Karthik"
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                          {errors.studentName && (
+                            <p className="mt-1.5 text-xs text-[#FF287B]">{errors.studentName}</p>
                           )}
                         </div>
-                      );
-                    })}
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setStep(1)}
-                      className="inline-flex min-h-[48px] items-center gap-2 border border-[#FFF4E4]/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
+                        <div>
+                          <label htmlFor="reg-college" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            College / Institution Name *
+                          </label>
+                          <input
+                            id="reg-college"
+                            type="text"
+                            value={form.collegeName}
+                            onChange={(e) => updateField('collegeName', e.target.value)}
+                            placeholder="e.g., EASA College of Engineering and Technology"
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                          {errors.collegeName && (
+                            <p className="mt-1.5 text-xs text-[#FF287B]">{errors.collegeName}</p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-dept" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            Department *
+                          </label>
+                          <input
+                            id="reg-dept"
+                            type="text"
+                            value={form.department}
+                            onChange={(e) => updateField('department', e.target.value)}
+                            placeholder="e.g., CSE / ECE / Visual Comm"
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                          {errors.department && (
+                            <p className="mt-1.5 text-xs text-[#FF287B]">{errors.department}</p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-year" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            Year of Study *
+                          </label>
+                          <select
+                            id="reg-year"
+                            value={form.yearOfStudy}
+                            onChange={(e) => updateField('yearOfStudy', e.target.value)}
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] focus:border-[#D7FF3F] focus:outline-none"
+                          >
+                            {YEARS.map((y) => (
+                              <option key={y} value={y}>
+                                {y}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-email" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            Email Address *
+                          </label>
+                          <input
+                            id="reg-email"
+                            type="email"
+                            value={form.email}
+                            onChange={(e) => updateField('email', e.target.value)}
+                            placeholder="student@college.edu"
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                          {errors.email && (
+                            <p className="mt-1.5 text-xs text-[#FF287B]">{errors.email}</p>
+                          )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="reg-mobile" className="mb-1.5 block text-xs font-medium text-[#C4B5FD]">
+                            Mobile Number (10 digits) *
+                          </label>
+                          <input
+                            id="reg-mobile"
+                            type="tel"
+                            value={form.mobile}
+                            onChange={(e) => updateField('mobile', e.target.value)}
+                            placeholder="9876543210"
+                            className="min-h-[48px] w-full rounded-xl border border-[#A855F7]/25 bg-[#09090F] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                          {errors.mobile && (
+                            <p className="mt-1.5 text-xs text-[#FF287B]">{errors.mobile}</p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end pt-2">
+                        <MagneticButton
+                          type="button"
+                          onClick={handleNext}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-7 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase"
+                        >
+                          <span>Continue to Event Selection</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </MagneticButton>
+                      </div>
+                    </motion.div>
+                  )}
+
+                  {/* STEP 2: MULTI-EVENT SELECTION & SQUAD DETAILS */}
+                  {step === 2 && (
+                    <motion.div
+                      key="step-2"
+                      initial={prefersReduced ? false : { opacity: 0, x: 16 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
+                      transition={{ duration: 0.22 }}
+                      className="space-y-6"
                     >
-                      <ArrowLeft className="h-4 w-4" />
-                      <span>Back</span>
-                    </button>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
+                            Step 02 · Select Events &amp; Build Cart
+                          </h2>
+                          <p className="mt-1 text-sm text-[#B6AEBD]">
+                            Add multiple cultural or technical events. Total updates live for one combined Cashfree payment.
+                          </p>
+                        </div>
+                        {checkingDup && (
+                          <span className="font-mono-tech text-[11px] text-[#D7FF3F]">
+                            Checking availability...
+                          </span>
+                        )}
+                      </div>
 
-                    <MagneticButton
-                      type="button"
-                      onClick={handleNext}
-                      className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-7 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase"
-                    >
-                      <span>Verify Details ({selectedEvents.length} Selected)</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </MagneticButton>
-                  </div>
-                </motion.div>
-              )}
+                      {/* Search & Category Filter */}
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex flex-wrap gap-1.5">
+                          {eventCategories.map((cat) => (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => setEventCategoryFilter(cat)}
+                              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                eventCategoryFilter === cat
+                                  ? 'bg-[#A855F7] text-white'
+                                  : 'border border-white/15 bg-[#09090F] text-[#B6AEBD] hover:text-[#FFF4E4]'
+                              }`}
+                            >
+                              {cat}
+                            </button>
+                          ))}
+                        </div>
 
-              {step === 3 && (
-                <motion.div
-                  key="step-3"
-                  initial={prefersReduced ? false : { opacity: 0, x: 16 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
-                  transition={{ duration: 0.25 }}
-                  className="space-y-6"
-                >
-                  <div>
-                    <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
-                      Step 03 · Verify Details &amp; Guidelines
-                    </h2>
-                    <p className="mt-1 text-sm text-[#B6AEBD]">
-                      Confirm your participant credentials and selected events before entering the
-                      one-time payment session.
-                    </p>
-                  </div>
+                        <div className="relative w-full sm:w-56">
+                          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#B6AEBD]" />
+                          <input
+                            type="search"
+                            value={eventSearch}
+                            onChange={(e) => setEventSearch(e.target.value)}
+                            placeholder="Search events..."
+                            className="min-h-[38px] w-full rounded-lg border border-white/15 bg-[#09090F] pr-3 pl-8 text-xs text-[#FFF4E4] focus:border-[#D7FF3F] focus:outline-none"
+                          />
+                        </div>
+                      </div>
 
-                  <div className="grid grid-cols-1 gap-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5 sm:grid-cols-2">
-                    <div>
-                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Lead Registrant
-                      </span>
-                      <p className="mt-1 font-bold text-[#FFF4E4]">{form.studentName}</p>
-                      <p className="text-xs text-[#B6AEBD]">
-                        {form.department} · {form.yearOfStudy}
-                      </p>
-                      <p className="text-xs text-[#B6AEBD]">{form.collegeName}</p>
-                    </div>
-                    <div>
-                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Contact &amp; Total Events
-                      </span>
-                      <p className="mt-1 font-bold text-[#D7FF3F]">
-                        {selectedEvents.length} Event{selectedEvents.length > 1 ? 's' : ''} (Separate QR Per Event)
-                      </p>
-                      <p className="text-xs text-[#B6AEBD]">{form.email}</p>
-                      <p className="text-xs text-[#B6AEBD]">{form.mobile}</p>
-                    </div>
+                      {/* Rich Event Cards */}
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        {filteredCatalogEvents.map((ev) => {
+                          const active = form.eventIds.includes(ev.id);
+                          const fee = Number(ev.feeAmount || 0);
+                          const slotsLeft =
+                            typeof ev.slotsRemaining === 'number'
+                              ? ev.slotsRemaining
+                              : Number(ev.capacity || 100);
+                          const disabled =
+                            !active && (ev.isActive === false || slotsLeft <= 0 || fee <= 0);
 
-                    <div className="space-y-2 border-t border-[#FFF4E4]/10 pt-3 sm:col-span-2">
-                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        Selected Events &amp; Squads
-                      </span>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {selectedEvents.map((ev) => {
-                          const team = form.teamByEvent[ev.id];
-                          const count = ev.isTeam
-                            ? 1 +
-                              (team?.teamMembers || []).filter((m) => m.name.trim().length >= 2)
-                                .length
-                            : 1;
+                          return (
+                            <motion.div
+                              key={ev.id}
+                              layout
+                              className={`flex flex-col overflow-hidden rounded-xl border transition-all ${
+                                active
+                                  ? 'border-[#D7FF3F] bg-[#1A1332] shadow-[0_0_24px_rgba(215,255,63,0.12)]'
+                                  : 'border-[#A855F7]/20 bg-[#09090F]/90 hover:border-[#A855F7]/50'
+                              }`}
+                            >
+                              {/* Event Image + Fee + Category */}
+                              <div className="relative h-32 w-full overflow-hidden bg-[#150E2A]">
+                                {ev.image && (
+                                  <img
+                                    src={ev.image}
+                                    alt={ev.title}
+                                    loading="lazy"
+                                    className="h-full w-full object-cover opacity-85 transition-transform duration-300 hover:scale-105"
+                                  />
+                                )}
+                                <div className="absolute inset-0 bg-gradient-to-t from-[#09090F] via-[#09090F]/35 to-transparent" />
+                                <span className="absolute top-2.5 left-2.5 rounded-md border border-white/20 bg-[#09090F]/80 px-2 py-0.5 font-mono-tech text-[10px] font-semibold text-[#C4B5FD] backdrop-blur-sm">
+                                  {ev.category}
+                                </span>
+                                <span className="absolute top-2.5 right-2.5 rounded-md bg-[#D7FF3F] px-2.5 py-1 font-mono-tech text-xs font-extrabold text-[#09090F]">
+                                  {fee > 0 ? `₹${fee}` : ev.feeDisplay || 'TBA'}
+                                </span>
+                              </div>
+
+                              {/* Content */}
+                              <div className="flex flex-1 flex-col justify-between p-4">
+                                <div>
+                                  <div className="flex items-start justify-between gap-2">
+                                    <h3 className="font-display text-base font-bold text-[#FFF4E4]">
+                                      {ev.title}
+                                    </h3>
+                                    {active && (
+                                      <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[#D7FF3F]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#D7FF3F]">
+                                        <Check className="h-3 w-3" /> In Cart
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#B6AEBD]">
+                                    {ev.description}
+                                  </p>
+                                </div>
+
+                                <div className="mt-3 space-y-3 border-t border-white/10 pt-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="text-[#C4B5FD]">{ev.participationType}</span>
+                                    <span
+                                      className={`font-mono-tech font-semibold ${
+                                        ev.isActive === false
+                                          ? 'text-[#FF287B]'
+                                          : slotsLeft <= 10
+                                          ? 'text-[#FF641E]'
+                                          : 'text-[#D7FF3F]'
+                                      }`}
+                                    >
+                                      {ev.isActive === false
+                                        ? 'Registration Closed'
+                                        : slotsLeft <= 0
+                                        ? 'Sold Out'
+                                        : `${slotsLeft} slots left`}
+                                    </span>
+                                  </div>
+
+                                  <button
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={() => toggleSelectEvent(ev.id)}
+                                    className={`flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg font-mono-tech text-xs font-bold uppercase transition-colors ${
+                                      active
+                                        ? 'border border-[#FF287B]/60 bg-[#FF287B]/15 text-[#FFF4E4] hover:bg-[#FF287B]'
+                                        : 'bg-[#7938FF] text-white hover:bg-[#A855F7] disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-[#B6AEBD]'
+                                    }`}
+                                  >
+                                    {active ? (
+                                      <>
+                                        <X className="h-3.5 w-3.5" />
+                                        <span>Remove Event</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Plus className="h-3.5 w-3.5" />
+                                        <span>
+                                          {ev.isActive === false
+                                            ? 'Closed'
+                                            : slotsLeft <= 0
+                                            ? 'Full'
+                                            : `Select Event · ₹${fee}`}
+                                        </span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            </motion.div>
+                          );
+                        })}
+                      </div>
+
+                      {errors.eventId && <p className="text-xs font-semibold text-[#FF287B]">{errors.eventId}</p>}
+
+                      {/* Team Details Forms for Selected Team Events */}
+                      {selectedEvents
+                        .filter((ev) => ev.isTeam)
+                        .map((ev) => {
+                          const team = form.teamByEvent[ev.id] || buildInitialTeamEntry(ev);
+                          const evErr = teamErrors[ev.id] || {};
                           return (
                             <div
                               key={ev.id}
-                              className="border border-[#FFF4E4]/10 bg-[#11111B] p-3"
+                              className="space-y-4 rounded-xl border border-[#A855F7]/30 bg-[#09090F] p-5"
                             >
-                              <p className="font-display text-sm font-bold text-[#FFF4E4]">
-                                {ev.title}
-                              </p>
-                              <p className="text-xs text-[#B6AEBD]">
-                                {ev.scheduleDay} · {ev.venue}
-                              </p>
-                              {ev.isTeam && (
-                                <p className="mt-1 text-xs text-[#D7FF3F]">
-                                  Team: {team?.teamName || 'Squad'} ({count} members)
-                                </p>
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                  <h3 className="font-display text-lg font-bold text-[#FFF4E4]">
+                                    Squad Details · {ev.title}
+                                  </h3>
+                                  <p className="text-xs text-[#B6AEBD]">
+                                    Team size: {ev.minTeamSize}–{ev.maxTeamSize} members (Lead:{' '}
+                                    {form.studentName || 'You'}).
+                                  </p>
+                                </div>
+
+                                {team.teamMembers.length < ev.maxTeamSize - 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => addTeamMemberForEvent(ev)}
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#D7FF3F] px-3 py-1.5 font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    <span>Add Teammate</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              <div>
+                                <label
+                                  htmlFor={`reg-team-name-${ev.id}`}
+                                  className="mb-1.5 block text-xs font-medium text-[#C4B5FD]"
+                                >
+                                  Team / Crew Name {ev.minTeamSize > 1 ? '*' : '(Optional)'}
+                                </label>
+                                <input
+                                  id={`reg-team-name-${ev.id}`}
+                                  type="text"
+                                  value={team.teamName}
+                                  onChange={(e) => updateEventTeamName(ev.id, e.target.value)}
+                                  placeholder={`e.g., Neon Pulse (${ev.title})`}
+                                  className="min-h-[44px] w-full rounded-lg border border-white/15 bg-[#120D24] px-3.5 text-sm text-[#FFF4E4] focus:border-[#D7FF3F] focus:outline-none"
+                                />
+                                {evErr.teamName && (
+                                  <p className="mt-1 text-xs text-[#FF287B]">{evErr.teamName}</p>
+                                )}
+                              </div>
+
+                              {team.teamMembers.length > 0 && (
+                                <div className="space-y-2.5">
+                                  {team.teamMembers.map((member, idx) => (
+                                    <div
+                                      key={idx}
+                                      className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center"
+                                    >
+                                      <input
+                                        type="text"
+                                        aria-label={`${ev.title} Teammate ${idx + 2} Name`}
+                                        value={member.name}
+                                        onChange={(e) =>
+                                          updateTeamMemberForEvent(ev.id, idx, 'name', e.target.value)
+                                        }
+                                        placeholder={`Member #${idx + 2} Full Name`}
+                                        className="min-h-[42px] rounded-lg border border-white/15 bg-[#120D24] px-3 text-sm text-[#FFF4E4] sm:col-span-6"
+                                      />
+                                      <input
+                                        type="text"
+                                        aria-label={`${ev.title} Teammate ${idx + 2} Department`}
+                                        value={member.department}
+                                        onChange={(e) =>
+                                          updateTeamMemberForEvent(
+                                            ev.id,
+                                            idx,
+                                            'department',
+                                            e.target.value
+                                          )
+                                        }
+                                        placeholder="Department (optional)"
+                                        className="min-h-[42px] rounded-lg border border-white/15 bg-[#120D24] px-3 text-sm text-[#FFF4E4] sm:col-span-5"
+                                      />
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove teammate ${idx + 2}`}
+                                        disabled={team.teamMembers.length <= ev.minTeamSize - 1}
+                                        onClick={() => removeTeamMemberForEvent(ev, idx)}
+                                        className="flex min-h-[42px] items-center justify-center rounded-lg border border-white/15 text-[#B6AEBD] hover:border-[#FF287B] hover:text-[#FF287B] disabled:opacity-30 sm:col-span-1"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {evErr.teamMembers && (
+                                <p className="text-xs text-[#FF287B]">{evErr.teamMembers}</p>
                               )}
                             </div>
                           );
                         })}
-                      </div>
-                    </div>
-                  </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 border border-[#FFF4E4]/15 bg-[#09090F] p-5">
-                    <div>
-                      <span className="font-mono-tech text-xs text-[#B6AEBD] uppercase">
-                        One-Time All-Events Fee (Pay Once)
-                      </span>
-                      <p className="font-display mt-1 text-2xl font-bold text-[#FFF4E4]">
-                        {feeDisplayLabel}
-                      </p>
-                    </div>
-                    <span className="bg-[#D7FF3F]/15 px-3 py-1 font-mono-tech text-[11px] font-semibold text-[#D7FF3F]">
-                      {isPaidFeeActive
-                        ? 'Single Payment Covers All Events'
-                        : 'One-Time Pass · Pay via UPI or Atrium Desk'}
-                    </span>
-                  </div>
-
-                  <div>
-                    <label className="flex cursor-pointer items-start gap-3">
-                      <input
-                        type="checkbox"
-                        checked={form.acceptedGuidelines}
-                        onChange={(e) => updateField('acceptedGuidelines', e.target.checked)}
-                        className="mt-1 h-4 w-4 border-[#FFF4E4]/30 bg-[#09090F] accent-[#D7FF3F]"
-                      />
-                      <span className="text-xs leading-relaxed text-[#B6AEBD] sm:text-sm">
-                        I confirm all details are accurate and agree to abide by the SARVAM 2027{' '}
-                        <Link to="/rules" className="text-[#D7FF3F] underline">
-                          general guidelines
-                        </Link>{' '}
-                        and EASA College campus code of conduct.
-                      </span>
-                    </label>
-                    {errors.acceptedGuidelines && (
-                      <p className="mt-1.5 text-xs text-[#FF287B]">{errors.acceptedGuidelines}</p>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setStep(2)}
-                      className="inline-flex min-h-[48px] items-center gap-2 border border-[#FFF4E4]/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
-                    >
-                      <ArrowLeft className="h-4 w-4" />
-                      <span>Modify Events</span>
-                    </button>
-
-                    <MagneticButton
-                      type="button"
-                      disabled={Boolean(duplicateAlert)}
-                      onClick={handleNext}
-                      className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-8 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-50"
-                    >
-                      <span>Proceed to Payment Session</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </MagneticButton>
-                  </div>
-                </motion.div>
-              )}
-
-              {step === 4 && (
-                <motion.form
-                  key="step-4"
-                  onSubmit={handleSubmit}
-                  noValidate
-                  initial={prefersReduced ? false : { opacity: 0, x: 16 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
-                  transition={{ duration: 0.25 }}
-                  className="space-y-6"
-                >
-                  {/* Payment Session Header & Countdown */}
-                  <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#FFF4E4]/12 pb-5">
-                    <div>
-                      <span className="font-mono-tech text-[11px] font-semibold tracking-widest text-[#D7FF3F] uppercase">
-                        Active Checkout · {paymentSessionId}
-                      </span>
-                      <h2 className="font-display mt-1 text-2xl font-bold text-[#FFF4E4]">
-                        Step 04 · One-Time Payment Session
-                      </h2>
-                      <p className="mt-1 text-sm text-[#B6AEBD]">
-                        Complete one payment session for all {selectedEvents.length} selected
-                        event(s) to generate your separate check-in QR passes.
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-3">
-                      <div
-                        className={`flex items-center gap-2 border px-3.5 py-2 font-mono-tech text-xs font-bold ${
-                          sessionSecondsLeft <= 60
-                            ? 'border-[#FF287B] bg-[#FF287B]/15 text-[#FF287B]'
-                            : 'border-[#D7FF3F]/40 bg-[#09090F] text-[#D7FF3F]'
-                        }`}
-                      >
-                        <Clock className="h-4 w-4" />
-                        <span>Session: {formatCountdown(sessionSecondsLeft)}</span>
-                      </div>
-                      {sessionSecondsLeft <= 0 && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                         <button
                           type="button"
-                          onClick={startFreshPaymentSession}
-                          className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#D7FF3F] bg-[#D7FF3F] px-3 py-1.5 font-mono-tech text-xs font-bold text-[#09090F] uppercase"
+                          onClick={() => setStep(1)}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
                         >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          <span>Refresh</span>
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back</span>
                         </button>
-                      )}
-                    </div>
-                  </div>
 
-                  {/* Single Fee & Order Summary */}
-                  <div className="flex flex-wrap items-center justify-between gap-4 border border-[#FFF4E4]/15 bg-[#09090F] p-5">
-                    <div className="space-y-1">
-                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        All-Events Registration Bundle · {selectedEvents.length} Pass
-                        {selectedEvents.length > 1 ? 'es' : ''}
-                      </span>
-                      <p className="text-sm font-semibold text-[#FFF4E4]">
-                        {form.studentName} · {selectedEvents.map((e) => e.title).join(', ')}
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                        One-Time Payable Amount
-                      </span>
-                      <p className="font-display text-2xl font-extrabold text-[#D7FF3F]">
-                        {feeDisplayLabel}
-                      </p>
-                    </div>
-                  </div>
+                        <MagneticButton
+                          type="button"
+                          onClick={handleNext}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-7 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase"
+                        >
+                          <span>Review Order Summary</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </MagneticButton>
+                      </div>
+                    </motion.div>
+                  )}
 
-                  {/* Payment Mode Selector */}
-                  <div>
-                    <p className="mb-3 font-mono-tech text-xs font-semibold tracking-wider text-[#B6AEBD] uppercase">
-                      Choose Payment Channel
-                    </p>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                      {PAYMENT_MODES.map((mode) => {
-                        const Icon = mode.icon;
-                        const active = form.paymentMethod === mode.id;
-                        return (
-                          <button
-                            key={mode.id}
-                            type="button"
-                            onClick={() => handleSelectPaymentMode(mode.id)}
-                            className={`flex flex-col items-start border p-4 text-left transition-all ${
-                              active
-                                ? 'border-[#D7FF3F] bg-[#D7FF3F]/12'
-                                : 'border-[#FFF4E4]/15 bg-[#09090F] hover:border-[#FFF4E4]/35'
-                            }`}
-                          >
-                            <Icon
-                              className={`h-5 w-5 ${active ? 'text-[#D7FF3F]' : 'text-[#B6AEBD]'}`}
-                            />
-                            <span className="font-display mt-2.5 text-sm font-bold text-[#FFF4E4]">
-                              {mode.label}
-                            </span>
-                            <span className="mt-0.5 text-[11px] text-[#B6AEBD]">{mode.sub}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                  {/* STEP 3: ORDER SUMMARY */}
+                  {step === 3 && (
+                    <motion.div
+                      key="step-3"
+                      initial={prefersReduced ? false : { opacity: 0, x: 16 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
+                      transition={{ duration: 0.22 }}
+                      className="space-y-6"
+                    >
+                      <div>
+                        <h2 className="font-display text-2xl font-bold text-[#FFF4E4]">
+                          Step 03 · Order Summary
+                        </h2>
+                        <p className="mt-1 text-sm text-[#B6AEBD]">
+                          Verify participant details and selected event fees before proceeding to Cashfree Checkout.
+                        </p>
+                      </div>
 
-                  {/* Channel-specific Interactive Payment Session Panel */}
-                  <div className="border border-[#FFF4E4]/15 bg-[#09090F] p-5 sm:p-6">
-                    {form.paymentMethod === 'UPI' && (
-                      <div className="grid grid-cols-1 items-center gap-6 md:grid-cols-12">
-                        <div className="flex flex-col items-center justify-center border border-[#FFF4E4]/15 bg-[#11111B] p-4 md:col-span-4">
-                          {upiQrDataUrl ? (
-                            <img
-                              src={upiQrDataUrl}
-                              alt="SARVAM 2027 UPI Payment QR"
-                              className="h-44 w-44 rounded bg-white p-2"
-                            />
-                          ) : (
-                            <div className="flex h-44 w-44 items-center justify-center bg-white/5 text-xs text-[#B6AEBD]">
-                              Generating UPI QR...
+                      <div className="grid grid-cols-1 gap-4 rounded-xl border border-white/15 bg-[#09090F] p-5 sm:grid-cols-2">
+                        <div>
+                          <span className="font-mono-tech text-[10px] text-[#C4B5FD] uppercase">
+                            Participant
+                          </span>
+                          <p className="mt-1 font-bold text-[#FFF4E4]">{form.studentName}</p>
+                          <p className="text-xs text-[#B6AEBD]">
+                            {form.department} · {form.yearOfStudy}
+                          </p>
+                          <p className="text-xs text-[#B6AEBD]">{form.collegeName}</p>
+                        </div>
+                        <div>
+                          <span className="font-mono-tech text-[10px] text-[#C4B5FD] uppercase">
+                            Contact Info
+                          </span>
+                          <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">{form.email}</p>
+                          <p className="text-xs text-[#B6AEBD]">{form.mobile}</p>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5 rounded-xl border border-white/15 bg-[#09090F] p-5">
+                        <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                          <span className="font-mono-tech text-xs font-semibold text-[#C4B5FD] uppercase">
+                            Selected Events ({selectedEvents.length})
+                          </span>
+                          <span className="font-mono-tech text-xs text-[#B6AEBD]">Fee (INR)</span>
+                        </div>
+                        {selectedEvents.map((ev) => {
+                          const team = form.teamByEvent[ev.id];
+                          return (
+                            <div
+                              key={ev.id}
+                              className="flex items-center justify-between border-b border-white/5 py-2 text-sm last:border-0"
+                            >
+                              <div>
+                                <p className="font-semibold text-[#FFF4E4]">{ev.title}</p>
+                                <p className="text-xs text-[#B6AEBD]">
+                                  {ev.participationType} · {ev.scheduleDay}
+                                  {ev.isTeam && team?.teamName ? ` · Team: ${team.teamName}` : ''}
+                                </p>
+                              </div>
+                              <span className="font-mono-tech font-bold text-[#D7FF3F]">
+                                ₹{Number(ev.feeAmount || 0)}
+                              </span>
                             </div>
-                          )}
-                          <span className="mt-2 font-mono-tech text-[10px] tracking-wider text-[#D7FF3F] uppercase">
-                            Scan with GPay / PhonePe / Paytm
+                          );
+                        })}
+                        <div className="flex items-center justify-between border-t border-white/15 pt-3">
+                          <span className="font-display text-base font-bold text-[#FFF4E4]">
+                            Total Payable Amount
+                          </span>
+                          <span className="font-display text-2xl font-extrabold text-[#D7FF3F]">
+                            ₹{totalPayableAmount}
                           </span>
                         </div>
+                      </div>
 
-                        <div className="space-y-4 md:col-span-8">
-                          <div>
-                            <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                              Official Festival UPI ID
-                            </span>
-                            <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                              <code className="border border-[#FFF4E4]/20 bg-[#11111B] px-3.5 py-2 font-mono-tech text-sm text-[#FFF4E4]">
-                                {festivalConfig.payment.upiId}
-                              </code>
-                              <button
-                                type="button"
-                                onClick={handleCopyUpi}
-                                className="inline-flex min-h-[38px] items-center gap-1.5 border border-[#D7FF3F]/50 px-3 py-1.5 font-mono-tech text-xs text-[#D7FF3F] hover:bg-[#D7FF3F] hover:text-[#09090F]"
-                              >
-                                {copiedUpi ? (
-                                  <>
-                                    <Check className="h-3.5 w-3.5" />
-                                    <span>Copied</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3.5 w-3.5" />
-                                    <span>Copy UPI ID</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          </div>
+                      <div>
+                        <label className="flex cursor-pointer items-start gap-3">
+                          <input
+                            type="checkbox"
+                            checked={form.acceptedGuidelines}
+                            onChange={(e) => updateField('acceptedGuidelines', e.target.checked)}
+                            className="mt-1 h-4 w-4 accent-[#D7FF3F]"
+                          />
+                          <span className="text-xs leading-relaxed text-[#B6AEBD] sm:text-sm">
+                            I confirm all details are accurate and agree to abide by the SARVAM 2027{' '}
+                            <Link to="/rules" className="text-[#D7FF3F] underline">
+                              general guidelines
+                            </Link>{' '}
+                            and EASA College campus code of conduct.
+                          </span>
+                        </label>
+                        {errors.acceptedGuidelines && (
+                          <p className="mt-1.5 text-xs text-[#FF287B]">{errors.acceptedGuidelines}</p>
+                        )}
+                      </div>
 
-                          <div>
-                            <label
-                              htmlFor="pay-ref-upi"
-                              className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
-                            >
-                              UPI Transaction / UTR Reference ID *
-                            </label>
-                            <input
-                              id="pay-ref-upi"
-                              type="text"
-                              value={form.paymentReference}
-                              onChange={(e) => updateField('paymentReference', e.target.value)}
-                              placeholder="e.g., 418902736192 or UPI4189027"
-                              className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                            />
-                            {errors.paymentReference && (
-                              <p className="mt-1.5 text-xs text-[#FF287B]">
-                                {errors.paymentReference}
-                              </p>
-                            )}
-                          </div>
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setStep(2)}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
+                        >
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Edit Events</span>
+                        </button>
 
-                          <p className="text-xs text-[#B6AEBD]">
-                            {isPaidFeeActive
-                              ? `Pay ₹${oneTimeFeeAmount} once via UPI for all ${selectedEvents.length} selected event(s) and enter the UTR / transaction ID.`
-                              : 'Event fee is currently TBA / configurable. Enter an advance UPI reference if paying online, or switch to On-Campus Desk.'}
+                        <MagneticButton
+                          type="button"
+                          disabled={Boolean(duplicateAlert)}
+                          onClick={handleNext}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-8 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-50"
+                        >
+                          <span>Proceed to Secure Payment</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </MagneticButton>
+                      </div>
+                    </motion.div>
+                  )}
+
+                  {/* STEP 4: SECURE CASHFREE CHECKOUT & VERIFICATION */}
+                  {step === 4 && (
+                    <motion.div
+                      key="step-4"
+                      initial={prefersReduced ? false : { opacity: 0, x: 16 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={prefersReduced ? undefined : { opacity: 0, x: -16 }}
+                      transition={{ duration: 0.22 }}
+                      className="space-y-6"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/12 pb-5">
+                        <div>
+                          <span className="font-mono-tech text-[11px] font-semibold tracking-widest text-[#C4B5FD] uppercase">
+                            Cashfree Hosted Checkout ·{' '}
+                            {paymentConfig.mode === 'production' ? 'LIVE' : 'SANDBOX'}
+                          </span>
+                          <h2 className="font-display mt-1 text-2xl font-bold text-[#FFF4E4]">
+                            Step 04 · Secure Online Payment
+                          </h2>
+                          <p className="mt-1 text-sm text-[#B6AEBD]">
+                            Complete one combined payment of{' '}
+                            <strong className="text-[#D7FF3F]">₹{totalPayableAmount}</strong> for all{' '}
+                            {selectedEvents.length} selected event(s).
                           </p>
                         </div>
-                      </div>
-                    )}
 
-                    {(form.paymentMethod === 'Card' || form.paymentMethod === 'NetBanking') && (
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#FFF4E4]/10 pb-3">
+                        <div className="inline-flex items-center gap-2 rounded-lg border border-[#D7FF3F]/40 bg-[#09090F] px-3 py-2 text-xs font-semibold text-[#D7FF3F]">
+                          <ShieldCheck className="h-4 w-4" />
+                          <span>256-Bit Encrypted</span>
+                        </div>
+                      </div>
+
+                      {/* Verification / Pending / Failure / Cancelled Banner */}
+                      {verifyingPayment && (
+                        <div className="flex items-center gap-3 rounded-xl border border-[#A855F7]/50 bg-[#7938FF]/15 p-5">
+                          <Loader2 className="h-6 w-6 animate-spin text-[#D7FF3F]" />
                           <div>
-                            <span className="font-mono-tech text-[10px] text-[#D7FF3F] uppercase">
-                              {form.paymentMethod === 'Card'
-                                ? 'Card Checkout Session'
-                                : 'NetBanking Transfer Session'}
-                            </span>
-                            <p className="text-sm font-semibold text-[#FFF4E4]">
-                              {festivalConfig.payment.payeeName}
+                            <p className="font-bold text-[#FFF4E4]">
+                              Verifying payment with Cashfree backend...
+                            </p>
+                            <p className="text-xs text-[#C4B5FD]">
+                              Please wait while we confirm order {activeOrderId}. Do not close this tab.
                             </p>
                           </div>
-                          <span className="font-mono-tech text-xs text-[#B6AEBD]">
-                            Session: {paymentSessionId}
-                          </span>
                         </div>
+                      )}
 
-                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                          <div>
-                            <label
-                              htmlFor="pay-bank"
-                              className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
-                            >
-                              {form.paymentMethod === 'Card'
-                                ? 'Card Network / Issuer'
-                                : 'Select Bank Portal'}
-                            </label>
-                            <select
-                              id="pay-bank"
-                              value={selectedBank}
-                              onChange={(e) => setSelectedBank(e.target.value)}
-                              className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] focus:border-[#D7FF3F] focus:outline-none"
-                            >
-                              {form.paymentMethod === 'Card' ? (
-                                <>
-                                  <option value="Visa / Mastercard">Visa / Mastercard</option>
-                                  <option value="RuPay Domestic">RuPay Domestic</option>
-                                  <option value="Campus Debit Card">Campus / Institutional Card</option>
-                                </>
-                              ) : (
-                                <>
-                                  <option value="SBI / Nationalized Bank">
-                                    State Bank of India (SBI)
-                                  </option>
-                                  <option value="HDFC / ICICI / Axis">HDFC / ICICI / Axis Bank</option>
-                                  <option value="Canara / Indian Bank">
-                                    Canara / Indian Bank / IOB
-                                  </option>
-                                </>
-                              )}
-                            </select>
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="pay-ref-gw"
-                              className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
-                            >
-                              Gateway Authorization / Reference ID *
-                            </label>
-                            <input
-                              id="pay-ref-gw"
-                              type="text"
-                              value={form.paymentReference}
-                              onChange={(e) => updateField('paymentReference', e.target.value)}
-                              placeholder="Authorize below or paste bank ref ID"
-                              className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                            />
-                            {errors.paymentReference && (
-                              <p className="mt-1.5 text-xs text-[#FF287B]">
-                                {errors.paymentReference}
+                      {!verifyingPayment && paymentState.status === 'PENDING' && activeOrderId && (
+                        <div className="space-y-3 rounded-xl border border-[#A855F7]/50 bg-[#7938FF]/15 p-5">
+                          <div className="flex items-center gap-3">
+                            <Loader2 className="h-5 w-5 animate-spin text-[#D7FF3F]" />
+                            <div>
+                              <p className="font-bold text-[#FFF4E4]">
+                                Payment Verification In Progress
                               </p>
-                            )}
+                              <p className="text-xs text-[#C4B5FD]">
+                                Order {activeOrderId} · Checking Cashfree status automatically...
+                              </p>
+                            </div>
                           </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                           <button
                             type="button"
-                            onClick={handleAuthorizeCheckoutSession}
-                            className="inline-flex min-h-[42px] items-center gap-2 border border-[#D7FF3F] bg-[#D7FF3F]/15 px-4 py-2 font-mono-tech text-xs font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
+                            onClick={() => verifyOrderWithBackend(activeOrderId, { usePostVerify: true })}
+                            className="inline-flex items-center gap-2 rounded-lg border border-[#D7FF3F] bg-[#09090F] px-4 py-2 text-xs font-semibold text-[#D7FF3F] hover:bg-[#D7FF3F] hover:text-[#09090F]"
                           >
-                            <CheckCircle2 className="h-4 w-4" />
-                            <span>
-                              {gatewayAuthorized
-                                ? 'Session Reference Generated'
-                                : `Authorize ${form.paymentMethod} Session`}
-                            </span>
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            <span>Check Payment Status Now</span>
                           </button>
-                          <span className="text-xs text-[#B6AEBD]">
-                            Selected channel: {selectedBank}
-                          </span>
                         </div>
-                      </div>
-                    )}
+                      )}
 
-                    {form.paymentMethod === 'Desk Verification' && (
-                      <div className="space-y-4">
-                        <div className="flex items-start gap-3">
-                          <Building2 className="mt-0.5 h-5 w-5 shrink-0 text-[#D7FF3F]" />
-                          <div>
-                            <h3 className="font-display text-base font-bold text-[#FFF4E4]">
-                              On-Campus Atrium Desk Verification
-                            </h3>
-                            <p className="mt-1 text-xs leading-relaxed text-[#B6AEBD]">
-                              {festivalConfig.payment.deskNote}.{' '}
-                              {isPaidFeeActive
-                                ? 'Enter your pre-issued campus fee receipt number below.'
-                                : 'Your one-time multi-event registration locks immediately and separate check-in QR passes will be issued for every selected event.'}
-                            </p>
+                      {!verifyingPayment &&
+                        ['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status) && (
+                          <div className="space-y-3 rounded-xl border border-[#FF287B] bg-[#FF287B]/12 p-5">
+                            <div className="flex items-start gap-3">
+                              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#FF287B]" />
+                              <div>
+                                <p className="font-bold text-[#FFF4E4]">
+                                  Payment {paymentState.status}
+                                </p>
+                                <p className="mt-1 text-xs text-[#FFF4E4]/85">
+                                  {paymentState.message} Your participant details and {selectedEvents.length}{' '}
+                                  selected event(s) are preserved below.
+                                </p>
+                              </div>
+                            </div>
                           </div>
+                        )}
+
+                      {/* Accepted Online Methods Grid */}
+                      <div className="rounded-xl border border-white/15 bg-[#09090F] p-5">
+                        <p className="font-mono-tech text-xs font-semibold text-[#C4B5FD] uppercase">
+                          Supported Cashfree Online Payment Channels
+                        </p>
+                        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                          {[
+                            { icon: QrCode, label: 'Dynamic UPI QR', sub: 'Exact order amount' },
+                            { icon: Wallet, label: 'GPay / PhonePe / Paytm', sub: 'BHIM & UPI Intent' },
+                            { icon: CreditCard, label: 'Credit & Debit Cards', sub: 'Visa, MC, RuPay' },
+                            { icon: Landmark, label: 'NetBanking & Wallets', sub: 'All major banks' },
+                          ].map((ch) => {
+                            const Icon = ch.icon;
+                            return (
+                              <div
+                                key={ch.label}
+                                className="rounded-lg border border-white/10 bg-[#120D24] p-3.5"
+                              >
+                                <Icon className="h-5 w-5 text-[#D7FF3F]" />
+                                <p className="mt-2 text-xs font-bold text-[#FFF4E4]">{ch.label}</p>
+                                <p className="text-[11px] text-[#B6AEBD]">{ch.sub}</p>
+                              </div>
+                            );
+                          })}
                         </div>
-
-                        <div>
-                          <label
-                            htmlFor="pay-ref-desk"
-                            className="mb-1.5 block text-xs font-medium text-[#B6AEBD]"
-                          >
-                            Campus Receipt Reference {isPaidFeeActive ? '*' : '(Optional)'}
-                          </label>
-                          <input
-                            id="pay-ref-desk"
-                            type="text"
-                            value={form.paymentReference}
-                            onChange={(e) => updateField('paymentReference', e.target.value)}
-                            placeholder={
-                              isPaidFeeActive
-                                ? 'e.g., EASA-DESK-1042'
-                                : 'Optional desk slip ID (leave blank if paying at check-in)'
-                            }
-                            className="min-h-[46px] w-full border border-[#FFF4E4]/20 bg-[#11111B] px-4 text-sm text-[#FFF4E4] placeholder:text-[#B6AEBD]/40 focus:border-[#D7FF3F] focus:outline-none"
-                          />
-                          {errors.paymentReference && (
-                            <p className="mt-1.5 text-xs text-[#FF287B]">
-                              {errors.paymentReference}
-                            </p>
-                          )}
-                        </div>
+                        <p className="mt-4 text-xs text-[#B6AEBD]">
+                          All transactions are processed exclusively via Cashfree&apos;s secure checkout
+                          session. We never store card numbers, CVV, or UPI PINs.
+                        </p>
                       </div>
-                    )}
-                  </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setStep(3)}
-                      className="inline-flex min-h-[48px] items-center gap-2 border border-[#FFF4E4]/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
-                    >
-                      <ArrowLeft className="h-4 w-4" />
-                      <span>Back to Verify</span>
-                    </button>
-
-                    <MagneticButton
-                      type="submit"
-                      disabled={submitting || Boolean(duplicateAlert) || sessionSecondsLeft <= 0}
-                      className="inline-flex min-h-[48px] items-center gap-2 bg-[#D7FF3F] px-8 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>
-                        {submitting
-                          ? 'Generating Event Passes...'
-                          : `Complete Payment & Generate ${selectedEvents.length} Pass${
-                              selectedEvents.length > 1 ? 'es' : ''
-                            }`}
-                      </span>
-                    </MagneticButton>
-                  </div>
-                </motion.form>
-              )}
-
-              {step === 5 && confirmedPasses.length > 0 && (
-                <motion.div
-                  key="step-5"
-                  initial={prefersReduced ? false : { opacity: 0, scale: 0.96 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.35 }}
-                  className="space-y-6"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#FFF4E4]/12 pb-5">
-                    <div className="flex items-center gap-3">
-                      <CheckCircle2 className="h-8 w-8 text-[#D7FF3F]" />
-                      <div>
-                        <span className="font-mono-tech text-xs tracking-widest text-[#D7FF3F] uppercase">
-                          {confirmedPasses.length} Event Pass
-                          {confirmedPasses.length > 1 ? 'es' : ''} Confirmed · One-Time Fee
-                        </span>
-                        <h2 className="font-display text-2xl font-extrabold text-[#FFF4E4] sm:text-3xl">
-                          Your Separate Event Check-In QR Passes
-                        </h2>
-                      </div>
-                    </div>
-
-                    {confirmedBundleCode && (
-                      <span className="border border-[#7938FF] bg-[#7938FF]/15 px-4 py-2 font-mono-tech text-sm font-bold text-[#FFF4E4]">
-                        Bundle: {confirmedBundleCode}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Top Action Bar for Downloading All Passes Combined */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 border border-[#D7FF3F]/30 bg-[#09090F] p-4">
-                    <p className="text-xs text-[#B6AEBD] sm:text-sm">
-                      Present each event&apos;s{' '}
-                      <strong className="text-[#FFF4E4]">individual QR code</strong> at that
-                      arena&apos;s check-in desk.
-                    </p>
-                    <div className="flex flex-wrap gap-2.5">
-                      {confirmedPasses.length > 1 && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                         <button
                           type="button"
-                          onClick={handleDownloadAllPdf}
-                          disabled={Boolean(downloadingKey)}
-                          className="inline-flex min-h-[44px] items-center gap-2 bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-60"
+                          onClick={() => setStep(3)}
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
                         >
-                          <Download className="h-4 w-4" />
-                          <span>
-                            {downloadingKey === 'ALL'
-                              ? 'Generating PDF...'
-                              : `Download All ${confirmedPasses.length} Passes (PDF)`}
-                          </span>
+                          <ArrowLeft className="h-4 w-4" />
+                          <span>Back to Summary</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={registerMoreEvents}
-                        className="inline-flex min-h-[44px] items-center gap-2 border border-[#FFF4E4]/20 px-4 py-2.5 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase hover:border-[#FF287B]"
+
+                        <MagneticButton
+                          type="button"
+                          disabled={!isReadyToPay || creatingOrder || verifyingPayment}
+                          onClick={() =>
+                            handlePayWithCashfree({
+                              forceFreshRetry: ['FAILED', 'CANCELLED', 'EXPIRED'].includes(
+                                paymentState.status
+                              ),
+                            })
+                          }
+                          className="inline-flex min-h-[50px] items-center gap-2.5 rounded-xl bg-[#D7FF3F] px-8 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase shadow-[0_8px_30px_rgba(215,255,63,0.28)] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {creatingOrder ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Creating Cashfree Order...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="h-4 w-4" />
+                              <span>
+                                {['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status)
+                                  ? `Retry · Pay ₹${totalPayableAmount} Securely`
+                                  : `Pay ₹${totalPayableAmount} Securely`}
+                              </span>
+                            </>
+                          )}
+                        </MagneticButton>
+                      </div>
+                    </motion.div>
+                  )}
+
+                  {/* STEP 5: SERVER-VERIFIED CONFIRMATION + PDF RECEIPT + QR PASSES */}
+                  {step === 5 &&
+                    confirmedOrder?.paymentStatus === 'PAID' &&
+                    confirmedOrder?.registrationStatus === 'CONFIRMED' &&
+                    confirmedPasses.length > 0 && (
+                      <motion.div
+                        key="step-5"
+                        initial={prefersReduced ? false : { opacity: 0, scale: 0.96 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        transition={{ duration: 0.35 }}
+                        className="space-y-6"
                       >
-                        <RefreshCw className="h-4 w-4 text-[#FF287B]" />
-                        <span>Register More Events</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Individual Event Pass Cards — Separate QR Code Per Event */}
-                  <div className="space-y-5">
-                    {confirmedPasses.map((pass, idx) => (
-                      <div
-                        key={pass.registrationCode}
-                        className="overflow-hidden border border-[#D7FF3F]/40 bg-[#09090F]"
-                      >
-                        <div className="grid h-1.5 grid-cols-3">
-                          <div className="bg-[#D7FF3F]" />
-                          <div className="bg-[#FF287B]" />
-                          <div className="bg-[#7938FF]" />
-                        </div>
-
-                        <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
-                          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:col-span-9">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#FFF4E4]/10 pb-3 sm:col-span-2">
-                              <div>
-                                <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                                  Event Pass #{idx + 1} of {confirmedPasses.length}
-                                </span>
-                                <h3 className="font-display text-xl font-extrabold text-[#D7FF3F]">
-                                  {pass.eventTitle}
-                                </h3>
-                              </div>
-                              <span className="border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-1.5 font-mono-tech text-sm font-bold text-[#D7FF3F]">
-                                {pass.registrationCode}
-                              </span>
-                            </div>
-
+                        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/12 pb-6">
+                          <div className="flex items-center gap-4">
+                            <motion.div
+                              initial={prefersReduced ? false : { scale: 0 }}
+                              animate={{ scale: 1 }}
+                              transition={{ type: 'spring', stiffness: 260, damping: 18 }}
+                              className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#D7FF3F] text-[#09090F]"
+                            >
+                              <CheckCircle2 className="h-8 w-8" />
+                            </motion.div>
                             <div>
-                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                                Participant / Lead
+                              <span className="font-mono-tech text-xs font-bold tracking-widest text-[#D7FF3F] uppercase">
+                                Cashfree Verified PAID · Registration Confirmed
                               </span>
-                              <p className="font-display mt-1 text-base font-bold text-[#FFF4E4]">
-                                {pass.studentName}
-                              </p>
-                              <p className="text-xs text-[#B6AEBD]">{pass.collegeName}</p>
-                              <p className="text-xs text-[#B6AEBD]">
-                                {pass.department} · {pass.yearOfStudy}
-                              </p>
-                            </div>
-
-                            <div>
-                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                                Arena &amp; Schedule
-                              </span>
-                              <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
-                                {pass.venue}
-                              </p>
-                              <p className="text-xs text-[#B6AEBD]">
-                                {pass.scheduleDay}
-                                {pass.timeSlot ? ` · ${pass.timeSlot}` : ''}
-                              </p>
-                              <p className="text-xs text-[#B6AEBD]">
-                                {pass.participationType}
-                                {pass.teamName ? ` · ${pass.teamName} (${pass.teamCount})` : ''}
-                              </p>
-                            </div>
-
-                            <div className="sm:col-span-2">
-                              <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
-                                One-Time Payment &amp; Check-In Status
-                              </span>
-                              <p className="mt-1 text-xs font-semibold text-[#FFF4E4]">
-                                {pass.feeDisplay} · {pass.paymentMethod || 'Desk Verification'}
-                                {pass.paymentReference ? ` (Ref: ${pass.paymentReference})` : ''} ·{' '}
-                                <span className="text-[#FF287B]">{pass.paymentStatus}</span>
-                              </p>
+                              <h2 className="font-display text-2xl font-extrabold text-[#FFF4E4] sm:text-3xl">
+                                Passes Ready · ₹{confirmedOrder.amount} Paid
+                              </h2>
                             </div>
                           </div>
 
-                          {/* Separate QR Stub for This Event */}
-                          <div className="flex flex-col items-center justify-center gap-3 border-t border-[#FFF4E4]/12 pt-5 lg:col-span-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
-                            {passQrMap[pass.registrationCode] ? (
-                              <img
-                                src={passQrMap[pass.registrationCode]}
-                                alt={`Check-in QR for ${pass.eventTitle} (${pass.registrationCode})`}
-                                className="h-32 w-32 border border-[#FFF4E4]/20 bg-[#FFF4E4] p-1.5"
-                              />
-                            ) : (
-                              <div className="flex h-32 w-32 items-center justify-center border border-[#FFF4E4]/15 text-xs text-[#B6AEBD]">
-                                Generating QR...
-                              </div>
+                          <div className="rounded-xl border border-[#A855F7]/50 bg-[#7938FF]/15 px-4 py-2 font-mono-tech text-xs font-bold text-[#FFF4E4]">
+                            REG ID: {confirmedOrder.registrationId}
+                          </div>
+                        </div>
+
+                        {/* Verified Receipt & Bulk Pass Downloads */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D7FF3F]/35 bg-[#09090F] p-5">
+                          <div>
+                            <p className="text-sm font-semibold text-[#FFF4E4]">
+                              Download Your Verified Receipt &amp; Stage QR Passes
+                            </p>
+                            <p className="text-xs text-[#B6AEBD]">
+                              Cashfree Order: {confirmedOrder.orderId}
+                              {confirmedReceipt?.cashfreePaymentId
+                                ? ` · Txn Ref: ${confirmedReceipt.cashfreePaymentId}`
+                                : ''}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2.5">
+                            {confirmedReceipt && (
+                              <button
+                                type="button"
+                                onClick={handleDownloadReceipt}
+                                disabled={Boolean(downloadingKey)}
+                                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#A855F7] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-white uppercase hover:bg-[#7938FF] disabled:opacity-60"
+                              >
+                                <Receipt className="h-4 w-4" />
+                                <span>
+                                  {downloadingKey === 'RECEIPT'
+                                    ? 'Generating...'
+                                    : 'Download Payment Receipt (PDF)'}
+                                </span>
+                              </button>
                             )}
-                            <span className="text-center font-mono-tech text-[10px] tracking-wider text-[#D7FF3F] uppercase">
-                              Check-In QR · {pass.eventTitle}
-                            </span>
+
                             <button
                               type="button"
-                              onClick={() => handleDownloadSinglePdf(pass)}
+                              onClick={handleDownloadAllPdf}
                               disabled={Boolean(downloadingKey)}
-                              className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-2 font-mono-tech text-[11px] font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F] disabled:opacity-60"
+                              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-60"
                             >
-                              <Download className="h-3.5 w-3.5" />
+                              <Download className="h-4 w-4" />
                               <span>
-                                {downloadingKey === pass.registrationCode
-                                  ? 'Generating...'
-                                  : 'Download PDF'}
+                                {downloadingKey === 'ALL'
+                                  ? 'Generating PDF...'
+                                  : `Download ${
+                                      confirmedPasses.length > 1
+                                        ? `All ${confirmedPasses.length} Passes`
+                                        : 'Stage Pass'
+                                    } (PDF)`}
                               </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={registerMoreEvents}
+                              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/20 px-4 py-2.5 font-mono-tech text-xs font-semibold text-[#FFF4E4] uppercase hover:border-[#FF287B]"
+                            >
+                              <RefreshCw className="h-4 w-4 text-[#FF287B]" />
+                              <span>Register More Events</span>
                             </button>
                           </div>
                         </div>
-                      </div>
-                    ))}
+
+                        {/* Separate Event QR Passes */}
+                        <div className="space-y-4">
+                          {confirmedPasses.map((pass, idx) => (
+                            <div
+                              key={pass.registrationCode}
+                              className="overflow-hidden rounded-xl border border-[#D7FF3F]/40 bg-[#09090F]"
+                            >
+                              <div className="grid h-1.5 grid-cols-3">
+                                <div className="bg-[#D7FF3F]" />
+                                <div className="bg-[#FF287B]" />
+                                <div className="bg-[#7938FF]" />
+                              </div>
+
+                              <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
+                                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-9">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3 sm:col-span-2">
+                                    <div>
+                                      <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                        Event Pass #{idx + 1} of {confirmedPasses.length}
+                                      </span>
+                                      <h3 className="font-display text-xl font-extrabold text-[#D7FF3F]">
+                                        {pass.eventTitle}
+                                      </h3>
+                                    </div>
+                                    <span className="rounded-lg border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-1.5 font-mono-tech text-sm font-bold text-[#D7FF3F]">
+                                      {pass.registrationCode}
+                                    </span>
+                                  </div>
+
+                                  <div>
+                                    <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                      Participant
+                                    </span>
+                                    <p className="font-display mt-1 text-base font-bold text-[#FFF4E4]">
+                                      {pass.studentName}
+                                    </p>
+                                    <p className="text-xs text-[#B6AEBD]">{pass.collegeName}</p>
+                                    <p className="text-xs text-[#B6AEBD]">
+                                      {pass.department} · {pass.yearOfStudy}
+                                    </p>
+                                  </div>
+
+                                  <div>
+                                    <span className="font-mono-tech text-[10px] text-[#B6AEBD] uppercase">
+                                      Arena &amp; Schedule
+                                    </span>
+                                    <p className="mt-1 text-sm font-semibold text-[#FFF4E4]">
+                                      {pass.venue}
+                                    </p>
+                                    <p className="text-xs text-[#B6AEBD]">
+                                      {pass.scheduleDay}
+                                      {pass.timeSlot ? ` · ${pass.timeSlot}` : ''}
+                                    </p>
+                                    <p className="text-xs text-[#D7FF3F]">
+                                      Verified PAID · {pass.feeDisplay} ({pass.paymentMethod})
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-col items-center justify-center gap-3 border-t border-white/10 pt-4 lg:col-span-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
+                                  {passQrMap[pass.registrationCode] ? (
+                                    <img
+                                      src={passQrMap[pass.registrationCode]}
+                                      alt={`Check-in QR for ${pass.eventTitle}`}
+                                      className="h-32 w-32 rounded-lg border border-white/20 bg-[#FFF4E4] p-1.5"
+                                    />
+                                  ) : (
+                                    <div className="flex h-32 w-32 items-center justify-center rounded-lg border border-white/15 text-xs text-[#B6AEBD]">
+                                      Generating QR...
+                                    </div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDownloadSinglePdf(pass)}
+                                    disabled={Boolean(downloadingKey)}
+                                    className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#D7FF3F] bg-[#D7FF3F]/15 px-3 py-2 font-mono-tech text-[11px] font-bold text-[#D7FF3F] uppercase hover:bg-[#D7FF3F] hover:text-[#09090F]"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                    <span>Download Pass</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </motion.div>
+                    )}
+                </AnimatePresence>
+              </div>
+            </div>
+
+            {/* RIGHT COLUMN: Sticky Order Summary & Dynamic Cart (Desktop) */}
+            {step < 5 && (
+              <aside className="hidden lg:sticky lg:top-28 lg:col-span-4 lg:block">
+                <div className="rounded-2xl border border-[#A855F7]/30 bg-[#120D24]/90 p-6 shadow-[0_24px_60px_rgba(12,4,28,0.65)] backdrop-blur-xl">
+                  <div className="flex items-center justify-between border-b border-white/12 pb-4">
+                    <div className="flex items-center gap-2">
+                      <ShoppingBag className="h-5 w-5 text-[#D7FF3F]" />
+                      <h2 className="font-display text-lg font-bold text-[#FFF4E4]">
+                        Event Cart
+                      </h2>
+                    </div>
+                    <span className="rounded-full bg-[#A855F7]/25 px-2.5 py-0.5 font-mono-tech text-xs font-bold text-[#C4B5FD]">
+                      {selectedEvents.length} Selected
+                    </span>
                   </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+
+                  {form.studentName && (
+                    <div className="mt-4 rounded-xl border border-white/10 bg-[#09090F] p-3 text-xs">
+                      <p className="font-semibold text-[#FFF4E4]">{form.studentName}</p>
+                      <p className="truncate text-[#B6AEBD]">{form.email || 'Add email'}</p>
+                    </div>
+                  )}
+
+                  <div className="mt-4 max-h-72 space-y-2.5 overflow-y-auto pr-1">
+                    {selectedEvents.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-white/15 bg-[#09090F]/60 p-5 text-center text-xs text-[#B6AEBD]">
+                        No events in your cart yet. Select one or more events in Step 2.
+                      </div>
+                    ) : (
+                      selectedEvents.map((ev) => (
+                        <div
+                          key={ev.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#09090F] px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-bold text-[#FFF4E4]">{ev.title}</p>
+                            <p className="text-[11px] text-[#B6AEBD]">{ev.category}</p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono-tech text-xs font-bold text-[#D7FF3F]">
+                              ₹{Number(ev.feeAmount || 0)}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${ev.title}`}
+                              onClick={() => toggleSelectEvent(ev.id)}
+                              className="rounded p-1 text-[#B6AEBD] hover:bg-[#FF287B]/20 hover:text-[#FF287B]"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="mt-5 space-y-2 border-t border-white/12 pt-4">
+                    <div className="flex items-center justify-between text-xs text-[#B6AEBD]">
+                      <span>Selected Events</span>
+                      <span>{selectedEvents.length}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-display text-sm font-bold text-[#FFF4E4]">
+                        Total Payable (INR)
+                      </span>
+                      <span className="font-display text-2xl font-extrabold text-[#D7FF3F]">
+                        ₹{totalPayableAmount}
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={primaryCartAction}
+                    disabled={
+                      step === 4
+                        ? !isReadyToPay || creatingOrder || verifyingPayment
+                        : selectedEvents.length === 0 && step >= 2
+                    }
+                    className="mt-5 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase transition hover:bg-[#FFF4E4] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Lock className="h-4 w-4" />
+                    <span>
+                      {step === 1
+                        ? 'Next: Select Events'
+                        : step === 2
+                        ? `Next: Review (${selectedEvents.length})`
+                        : step === 3
+                        ? `Proceed · ₹${totalPayableAmount}`
+                        : creatingOrder
+                        ? 'Starting Cashfree...'
+                        : `Pay ₹${totalPayableAmount} Securely`}
+                    </span>
+                  </button>
+
+                  <p className="mt-3 text-center font-mono-tech text-[10px] text-[#B6AEBD]">
+                    Dynamic UPI QR · GPay · PhonePe · Cards · NetBanking
+                  </p>
+                </div>
+              </aside>
+            )}
           </div>
         </div>
+
+        {/* MOBILE STICKY BOTTOM PAYMENT SUMMARY BAR */}
+        {step < 5 && (
+          <div className="fixed right-0 bottom-0 left-0 z-40 border-t border-[#A855F7]/40 bg-[#0D081B]/95 px-4 py-3 backdrop-blur-xl lg:hidden">
+            <div className="mx-auto flex max-w-xl items-center justify-between gap-3">
+              <div>
+                <p className="font-mono-tech text-[10px] text-[#C4B5FD] uppercase">
+                  {selectedEvents.length} Event{selectedEvents.length === 1 ? '' : 's'} Selected
+                </p>
+                <p className="font-display text-xl font-extrabold text-[#D7FF3F]">
+                  ₹{totalPayableAmount}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={primaryCartAction}
+                disabled={
+                  step === 4
+                    ? !isReadyToPay || creatingOrder || verifyingPayment
+                    : selectedEvents.length === 0 && step >= 2
+                }
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-50"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>
+                  {step === 4 ? `Pay ₹${totalPayableAmount} Securely` : 'Continue'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </PageTransition>
   );

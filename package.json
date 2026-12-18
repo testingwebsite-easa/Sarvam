@@ -17,11 +17,14 @@
     "start": "node server/index.js",
     "start:lb": "node server/load-balancer.js",
     "start:cluster": "node server/cluster.js",
-    "security:check": "node server/security-check.js"
+    "security:check": "node server/security-check.js",
+    "payment:check": "node server/payment-check.js"
   },
   "dependencies": {
+    "@cashfreepayments/cashfree-js": "^1.0.7",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
+    "@supabase/server": "^1.10.0",
     "@supabase/supabase-js": "^2.120.0",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",

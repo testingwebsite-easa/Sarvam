@@ -279,6 +279,137 @@ export const unblockIpSchema = z.object({
     .regex(/^[0-9a-fA-F:.]{3,45}$/, 'Provide a valid IPv4 or IPv6 address.'),
 });
 
+export function buildCheckoutOrderSchema(eventsById) {
+  return z
+    .object({
+      studentName: z
+        .string()
+        .transform(sanitizePlainText)
+        .pipe(
+          z
+            .string()
+            .min(2, 'Enter at least 2 characters for full name.')
+            .max(100, 'Name is too long.')
+        ),
+      collegeName: z
+        .string()
+        .transform(sanitizePlainText)
+        .pipe(z.string().min(3, 'Enter your full college or university name.').max(150)),
+      department: z
+        .string()
+        .transform(sanitizePlainText)
+        .pipe(z.string().min(2, 'Enter your department (e.g., CSE, ECE, Visual Comm).').max(80)),
+      yearOfStudy: z.enum(ALLOWED_YEARS, {
+        error: 'Select a valid year of study.',
+      }),
+      email: z.string().trim().toLowerCase().email('Enter a valid email address.').max(150),
+      mobile: z
+        .string()
+        .trim()
+        .refine((val) => {
+          const digits = val.replace(/\D/g, '');
+          return digits.length >= 10 && digits.length <= 13;
+        }, 'Enter a valid 10-digit mobile number.'),
+      events: z
+        .array(
+          z.object({
+            eventId: z.string().trim().min(1, 'Select an event category.'),
+            teamName: z.string().optional().default('').transform(sanitizePlainText),
+            teamMembers: z
+              .array(
+                z.object({
+                  name: z.string().transform(sanitizePlainText),
+                  department: z.string().optional().default('').transform(sanitizePlainText),
+                })
+              )
+              .optional()
+              .default([]),
+          })
+        )
+        .min(1, 'Select at least one event to proceed.')
+        .max(25, 'Too many events in a single registration.'),
+      acceptedGuidelines: z.literal(true, {
+        error: 'Please accept the festival code of conduct and rulebook.',
+      }),
+      idempotencyKey: z.string().trim().max(128).optional().default(''),
+    })
+    .superRefine((data, ctx) => {
+      const seen = new Set();
+      data.events.forEach((entry, idx) => {
+        if (seen.has(entry.eventId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['eventId'],
+            message: 'Duplicate event selected in the same registration.',
+          });
+          return;
+        }
+        seen.add(entry.eventId);
+
+        const ev = eventsById.get(entry.eventId);
+        if (!ev) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['eventId'],
+            message: 'Selected event is not part of the active SARVAM 2027 catalog.',
+          });
+          return;
+        }
+        if (ev.isActive === false) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['eventId'],
+            message: `${ev.title} registration is currently disabled by organizers.`,
+          });
+          return;
+        }
+        if (!(Number(ev.feeAmount) > 0)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['eventId'],
+            message: `${ev.title} does not have a valid payable registration fee configured.`,
+          });
+          return;
+        }
+
+        const activeMembers = (entry.teamMembers || []).filter((m) => m.name.length >= 2);
+        if (ev.isTeam && ev.minTeamSize > 1) {
+          if (!entry.teamName || entry.teamName.length < 2) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['events', idx, 'teamName'],
+              message: `Team name is required for ${ev.title}.`,
+            });
+          }
+          const totalCount = 1 + activeMembers.length;
+          if (totalCount < ev.minTeamSize) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['events', idx, 'teamMembers'],
+              message: `${ev.title} requires at least ${ev.minTeamSize} participants (add ${
+                ev.minTeamSize - totalCount
+              } more team member${ev.minTeamSize - totalCount === 1 ? '' : 's'}).`,
+            });
+          }
+          if (totalCount > ev.maxTeamSize) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['events', idx, 'teamMembers'],
+              message: `${ev.title} allows a maximum of ${ev.maxTeamSize} participants.`,
+            });
+          }
+        }
+      });
+    });
+}
+
+export const verifyOrderSchema = z.object({
+  orderId: z
+    .string()
+    .trim()
+    .regex(/^SARVAM27-ORDER-[A-Z0-9_-]{6,32}$/i, 'Invalid SARVAM 2027 Cashfree Order ID.'),
+});
+
 export const passCheckInSchema = z.object({
   registrationCode: z
     .string()
@@ -302,6 +433,8 @@ export const eventUpdateSchema = z
     feeAmount: z.union([z.null(), z.coerce.number().min(0).max(50000)]),
     feeDisplay: z.string().transform(sanitizePlainText).pipe(z.string().min(1).max(60)),
     paymentRequired: z.boolean(),
+    capacity: z.coerce.number().int().min(1).max(10000).optional().default(100),
+    isActive: z.boolean().optional().default(true),
     scheduleDay: z.string().transform(sanitizePlainText).pipe(z.string().min(2).max(60)),
     timeSlot: z.string().transform(sanitizePlainText).pipe(z.string().min(2).max(100)),
     venue: z.string().transform(sanitizePlainText).pipe(z.string().min(2).max(120)),

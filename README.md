@@ -21,14 +21,16 @@ Multi-page web application for **SARVAM 2027**, hosted by **EASA College of Engi
 - `/sponsors` — Sponsors & Partners (Dual-Track Marquee, Tiers, Live Sponsorship Enquiry)
 - `/contact` — Contact & Campus Map (Coordinators, EASA Address, Transit Map, Direct Inquiry Form)
 - `/rules` — General Rules & Guidelines
-- `/admin` — Unlisted Organizer Dashboard (authenticated access only; not linked in public navigation)
+- `/login` — Organizer Sign-In (Supabase Auth Email/Password, Magic Link & Reset + Organizer Credential fallback)
+- `/admin` — Protected Organizer Dashboard (`<ProtectedRoute requireOrganizer>`, redirects to `/login` when unauthenticated; unlisted from public nav)
 - `*` — Custom 404 Page
 
-## Organizer Dashboard (`/admin`)
+## Organizer Dashboard & Supabase Auth (`/login` & `/admin`)
 
-The organizer console is intentionally unlisted from public navigation and accessible directly at `/admin`.
+`/admin` is wrapped in `<ProtectedRoute requireOrganizer>` on the frontend and enforced by `requireAdmin` on every `/api/admin/*` route on the backend.
 
-- **Default Local Login:** Username `admin` / Password `sarvam2027admin` (seeded only when `admin_users` is empty; change immediately via the dashboard **Inquiries & Security** tab or configure `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SESSION_SECRET` in `.env` before deploying).
+- **Supabase Auth (Recommended):** Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (frontend) plus `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, and `SUPABASE_JWKS_URL` (backend, verified via `@supabase/server`). Grant organizer permissions strictly via server-side `app_metadata.role = "organizer"` (never `user_metadata`) or `ADMIN_ORGANIZER_EMAILS`.
+- **Fallback / Android Scanner Login:** Username `admin` / Password `sarvam2027admin` (seeded only when `admin_users` is empty; change immediately via **Inquiries & Security** or `.env`).
 - **Capabilities:** Inspect/filter/export registrations to CSV, edit event rules/fees/time slots live, manage Day 01/Day 02 schedule timelines, review inquiries, and update organizer password.
 
 ---

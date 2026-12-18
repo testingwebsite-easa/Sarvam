@@ -427,3 +427,244 @@ export async function downloadAllFestivalPassesPdf(passes, bundleCode = '') {
     : `${list[0].registrationCode}-ALL-PASSES.pdf`;
   doc.save(filename);
 }
+
+/**
+ * Generates an official SARVAM 2027 Payment Receipt PDF ONLY for verified PAID orders.
+ */
+export async function downloadPaymentReceiptPdf(receipt) {
+  if (
+    !receipt ||
+    receipt.paymentStatus !== 'PAID' ||
+    receipt.registrationStatus !== 'CONFIRMED'
+  ) {
+    throw new Error('Payment receipt can only be generated for verified PAID transactions.');
+  }
+
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 15;
+  const contentWidth = pageWidth - margin * 2;
+
+  // Background paper
+  doc.setFillColor(250, 248, 255);
+  doc.rect(0, 0, pageWidth, pageHeight, 'F');
+
+  // Border frame
+  doc.setDrawColor(45, 22, 92);
+  doc.setLineWidth(0.6);
+  doc.rect(margin, 14, contentWidth, pageHeight - 28);
+
+  // Dark purple / obsidian header banner
+  const headerH = 40;
+  doc.setFillColor(16, 10, 32);
+  doc.rect(margin, 14, contentWidth, headerH, 'F');
+
+  const segW = contentWidth / 3;
+  doc.setFillColor(168, 85, 247);
+  doc.rect(margin, 14 + headerH, segW, 2.5, 'F');
+  doc.setFillColor(215, 255, 63);
+  doc.rect(margin + segW, 14 + headerH, segW, 2.5, 'F');
+  doc.setFillColor(255, 40, 123);
+  doc.rect(margin + segW * 2, 14 + headerH, segW, 2.5, 'F');
+
+  // Emblem mark on PDF + Branding
+  doc.setFillColor(121, 56, 255);
+  doc.roundedRect(margin + 7, 21, 14, 14, 2, 2, 'F');
+  doc.setTextColor(215, 255, 63);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.text('S27', margin + 14, 30, { align: 'center' });
+
+  doc.setTextColor(255, 244, 228);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(19);
+  doc.text('SARVAM 2027 — OFFICIAL PAYMENT RECEIPT', margin + 25, 27);
+
+  doc.setTextColor(196, 181, 253);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(
+    'EASA College of Engineering and Technology (Autonomous), Coimbatore, Tamil Nadu',
+    margin + 25,
+    34
+  );
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(215, 255, 63);
+  doc.text(
+    pdfSafeText(`REG ID: ${receipt.registrationId}  |  CASHFREE ORDER: ${receipt.cashfreeOrderId}`),
+    margin + 25,
+    42
+  );
+
+  // Verified Status Banner
+  let y = 65;
+  doc.setFillColor(232, 255, 236);
+  doc.setDrawColor(22, 163, 74);
+  doc.setLineWidth(0.4);
+  doc.rect(margin + 6, y, contentWidth - 12, 16, 'FD');
+
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(21, 128, 61);
+  doc.text('VERIFIED PAYMENT STATUS: PAID & CONFIRMED', margin + 11, y + 6.8);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(35, 35, 50);
+  doc.text(
+    pdfSafeText(
+      `Cashfree Txn ID: ${receipt.cashfreePaymentId || 'Confirmed'}${
+        receipt.bankReference ? `  |  Bank Ref: ${receipt.bankReference}` : ''
+      }  |  Method: ${receipt.paymentMethod || 'Cashfree Online'}`
+    ),
+    margin + 11,
+    y + 12.5
+  );
+
+  // Two-column Participant + Transaction Info
+  y += 24;
+  const colW = (contentWidth - 18) / 2;
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(210, 200, 230);
+  doc.rect(margin + 6, y, colW, 44, 'FD');
+  doc.rect(margin + 12 + colW, y, colW, 44, 'FD');
+
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(121, 56, 255);
+  doc.text('PARTICIPANT DETAILS', margin + 10, y + 7);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(16, 10, 32);
+  doc.text(pdfSafeText(receipt.participantName), margin + 10, y + 14);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(60, 56, 76);
+  const collegeLines = doc.splitTextToSize(pdfSafeText(receipt.college), colW - 8);
+  doc.text(collegeLines.slice(0, 2), margin + 10, y + 20);
+  doc.text(
+    pdfSafeText(`${receipt.department || ''} (${receipt.yearOfStudy || ''})`),
+    margin + 10,
+    y + 30
+  );
+  doc.text(pdfSafeText(`${receipt.email} | ${receipt.phone}`), margin + 10, y + 37);
+
+  const rightX = margin + 12 + colW;
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(121, 56, 255);
+  doc.text('TRANSACTION SUMMARY', rightX + 4, y + 7);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(60, 56, 76);
+  doc.text(pdfSafeText(`Registration ID: ${receipt.registrationId}`), rightX + 4, y + 14);
+  doc.text(pdfSafeText(`Order ID: ${receipt.cashfreeOrderId}`), rightX + 4, y + 20.5);
+  doc.text(
+    pdfSafeText(`Paid At: ${new Date(receipt.paidAt || Date.now()).toLocaleString()}`),
+    rightX + 4,
+    y + 27
+  );
+  doc.text(
+    pdfSafeText(`Payment Method: ${receipt.paymentMethod || 'Cashfree Online'}`),
+    rightX + 4,
+    y + 33.5
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(21, 128, 61);
+  doc.text(
+    pdfSafeText(`Total Paid: Rs. ${Number(receipt.totalAmount).toFixed(2)} (INR)`),
+    rightX + 4,
+    y + 40
+  );
+
+  // Selected Events Table
+  y += 54;
+  doc.setFillColor(24, 16, 48);
+  doc.rect(margin + 6, y, contentWidth - 12, 9, 'F');
+  doc.setFont('courier', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(215, 255, 63);
+  doc.text('#', margin + 10, y + 6);
+  doc.text('SELECTED EVENT', margin + 20, y + 6);
+  doc.text('PASS CODE', margin + 108, y + 6);
+  doc.text('FEE (INR)', pageWidth - margin - 10, y + 6, { align: 'right' });
+
+  y += 9;
+  const rows = Array.isArray(receipt.events) ? receipt.events : [];
+  rows.forEach((ev, idx) => {
+    const rowH = 9;
+    doc.setFillColor(idx % 2 === 0 ? 255 : 244, idx % 2 === 0 ? 255 : 240, idx % 2 === 0 ? 255 : 252);
+    doc.setDrawColor(220, 212, 236);
+    doc.rect(margin + 6, y, contentWidth - 12, rowH, 'FD');
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(20, 16, 36);
+    doc.text(String(idx + 1), margin + 10, y + 6);
+    doc.setFont('helvetica', 'bold');
+    doc.text(pdfSafeText(ev.eventName), margin + 20, y + 6);
+    doc.setFont('courier', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(pdfSafeText(ev.passCode), margin + 108, y + 6);
+    doc.setFont('helvetica', 'bold');
+    doc.text(`Rs. ${Number(ev.eventPrice || 0).toFixed(2)}`, pageWidth - margin - 10, y + 6, {
+      align: 'right',
+    });
+    y += rowH;
+  });
+
+  // Grand Total Bar
+  doc.setFillColor(236, 228, 255);
+  doc.setDrawColor(121, 56, 255);
+  doc.rect(margin + 6, y, contentWidth - 12, 11, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(45, 22, 92);
+  doc.text(
+    pdfSafeText(`GRAND TOTAL PAID (${rows.length} EVENT${rows.length === 1 ? '' : 'S'})`),
+    margin + 10,
+    y + 7.2
+  );
+  doc.text(
+    `Rs. ${Number(receipt.totalAmount || 0).toFixed(2)} INR`,
+    pageWidth - margin - 10,
+    y + 7.2,
+    { align: 'right' }
+  );
+
+  // Security Verification Note
+  y += 20;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(80, 74, 98);
+  const note =
+    'This receipt is server-verified against Cashfree Payments Gateway and registered in the official SARVAM 2027 Supabase ledger. Present your downloaded Stage QR Passes along with your valid college photo ID card at the arena check-in desk.';
+  doc.text(doc.splitTextToSize(pdfSafeText(note), contentWidth - 12), margin + 6, y);
+
+  // Footer
+  const footerY = pageHeight - 22;
+  doc.setDrawColor(200, 192, 220);
+  doc.line(margin + 6, footerY - 3, pageWidth - margin - 6, footerY - 3);
+  doc.setFont('courier', 'normal');
+  doc.setFontSize(7.5);
+  doc.text(
+    pdfSafeText(`Generated: ${new Date().toLocaleString()}  |  SARVAM 2027 Finance Desk`),
+    margin + 6,
+    footerY + 2
+  );
+  doc.text(pdfSafeText(receipt.cashfreeOrderId), pageWidth - margin - 6, footerY + 2, {
+    align: 'right',
+  });
+
+  doc.save(`${receipt.registrationId}-RECEIPT.pdf`);
+}

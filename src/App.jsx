@@ -10,6 +10,8 @@ import Footer from './components/layout/Footer';
 import CustomCursor from './components/common/CustomCursor';
 import NoiseOverlay from './components/common/NoiseOverlay';
 import { FestivalDataProvider } from './context/FestivalDataContext';
+import { AuthProvider } from './context/AuthContext';
+import ProtectedRoute from './components/auth/ProtectedRoute';
 
 const HomePage = React.lazy(() => import('./pages/HomePage'));
 const AboutPage = React.lazy(() => import('./pages/AboutPage'));
@@ -22,6 +24,7 @@ const SponsorsPage = React.lazy(() => import('./pages/SponsorsPage'));
 const ContactPage = React.lazy(() => import('./pages/ContactPage'));
 const RulesPage = React.lazy(() => import('./pages/RulesPage'));
 const AdminPage = React.lazy(() => import('./pages/AdminPage'));
+const LoginPage = React.lazy(() => import('./pages/LoginPage'));
 const NotFoundPage = React.lazy(() => import('./pages/NotFoundPage'));
 
 gsap.registerPlugin(ScrollTrigger);
@@ -91,7 +94,8 @@ export default function App() {
   }, []);
 
   return (
-    <FestivalDataProvider>
+    <AuthProvider>
+      <FestivalDataProvider>
       <MotionConfig reducedMotion="user">
         <div className="relative min-h-screen bg-[#09090F] text-[#FFF4E4]">
           <CustomCursor />
@@ -113,7 +117,15 @@ export default function App() {
                   <Route path="/sponsors" element={<SponsorsPage />} />
                   <Route path="/contact" element={<ContactPage />} />
                   <Route path="/rules" element={<RulesPage />} />
-                  <Route path="/admin" element={<AdminPage />} />
+                  <Route path="/login" element={<LoginPage />} />
+                  <Route
+                    path="/admin"
+                    element={
+                      <ProtectedRoute requireOrganizer>
+                        <AdminPage />
+                      </ProtectedRoute>
+                    }
+                  />
                   <Route path="*" element={<NotFoundPage />} />
                 </Routes>
               </AnimatePresence>
@@ -124,5 +136,6 @@ export default function App() {
         </div>
       </MotionConfig>
     </FestivalDataProvider>
+    </AuthProvider>
   );
 }

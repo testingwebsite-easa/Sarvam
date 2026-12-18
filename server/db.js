@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createClient } from '@supabase/supabase-js';
+import { createAdminClient } from '@supabase/server/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isVercel = Boolean(process.env.VERCEL);
@@ -17,22 +17,29 @@ if (!fs.existsSync(dataDir)) {
 }
 
 const supabaseUrl = String(process.env.SUPABASE_URL || '').trim();
-const supabaseKey = String(
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+const rawSecretKey = String(
+  process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ''
 ).trim();
+const isValidSecretKey =
+  Boolean(rawSecretKey) &&
+  !rawSecretKey.includes('•') &&
+  !rawSecretKey.startsWith('REPLACE_WITH_');
 const testStoreFile = String(process.env.SARVAM_TEST_STORE_FILE || '').trim();
 
 const useTestStore = Boolean(testStoreFile);
 const supabase =
-  !useTestStore && supabaseUrl && supabaseKey
-    ? createClient(supabaseUrl, supabaseKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
+  !useTestStore && supabaseUrl && isValidSecretKey
+    ? createAdminClient({
+        env: {
+          url: supabaseUrl,
+          secretKeys: { default: rawSecretKey },
+        },
       })
     : null;
 
 if (!useTestStore && !supabase) {
   console.warn(
-    '[SARVAM-DB] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY. Set them in .env or Vercel Environment Variables and run supabase/schema.sql.'
+    '[SARVAM-DB] Missing or placeholder SUPABASE_URL / SUPABASE_SECRET_KEY. Set the full unmasked keys in .env or hosting environment variables and run supabase/schema.sql.'
   );
 }
 
@@ -41,8 +48,20 @@ if (!useTestStore && !supabase) {
 function readTestStore() {
   if (!fs.existsSync(testStoreFile)) {
     return {
-      seq: { registrations: 0, inquiries: 0, admin_users: 0, security_events: 0 },
+      seq: {
+        registrations: 0,
+        inquiries: 0,
+        admin_users: 0,
+        security_events: 0,
+        registration_orders: 0,
+        registration_events: 0,
+        payments: 0,
+      },
+      events: [],
       registrations: [],
+      registration_orders: [],
+      registration_events: [],
+      payments: [],
       inquiries: [],
       admin_users: [],
       site_content: {},
@@ -51,7 +70,22 @@ function readTestStore() {
       blocked_ips: {},
     };
   }
-  return JSON.parse(fs.readFileSync(testStoreFile, 'utf8'));
+  const parsed = JSON.parse(fs.readFileSync(testStoreFile, 'utf8'));
+  parsed.seq = {
+    registrations: 0,
+    inquiries: 0,
+    admin_users: 0,
+    security_events: 0,
+    registration_orders: 0,
+    registration_events: 0,
+    payments: 0,
+    ...(parsed.seq || {}),
+  };
+  parsed.events ||= [];
+  parsed.registration_orders ||= [];
+  parsed.registration_events ||= [];
+  parsed.payments ||= [];
+  return parsed;
 }
 
 function writeTestStore(store) {
@@ -67,16 +101,47 @@ export async function ensureDbReady() {
   }
   if (!supabase) {
     throw new Error(
-      'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+      'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SECRET_KEY in .env.'
     );
   }
   return true;
+}
+
+export function isPermissionDeniedError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return code === '42501' || msg.includes('permission denied');
+}
+
+export function isMissingTableError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    isPermissionDeniedError(err) ||
+    msg.includes('schema cache')
+  );
 }
 
 export function getDbInfo() {
   if (useTestStore) return { driver: 'test-store', persistent: false };
   if (supabase) return { driver: 'supabase', persistent: true };
   return { driver: 'unconfigured', persistent: false };
+}
+
+export async function verifySupabaseAccessToken(accessToken) {
+  if (!supabase || !accessToken) return null;
+  const { data, error } = await supabase.auth.getUser(accessToken);
+  if (error || !data?.user) return null;
+  return data.user;
+}
+
+export async function revokeSupabaseOtherSessions(accessToken) {
+  if (!supabase || !accessToken) return false;
+  const { error } = await supabase.auth.admin.signOut(accessToken, 'others');
+  if (error) throw error;
+  return true;
 }
 
 export function hashPassword(plainPassword) {
@@ -127,12 +192,13 @@ export async function seedAdminIfEmpty(defaultUsername, defaultPassword) {
     return;
   }
 
-  const { count, error } = await supabase
+  const { data: existingAdmins, error } = await supabase
     .from('admin_users')
-    .select('id', { count: 'exact', head: true });
+    .select('id')
+    .limit(1);
   if (error) throw error;
 
-  if (Number(count || 0) === 0) {
+  if (!existingAdmins || existingAdmins.length === 0) {
     const { error: insertErr } = await supabase.from('admin_users').upsert(
       {
         username: cleanUser,
@@ -562,6 +628,716 @@ function mapRegistrationRow(row) {
     checkedInAt: row.checked_in_at || null,
     checkedInBy: row.checked_in_by || null,
     bundleCode: row.bundle_code || null,
+    registrationStatus: row.registration_status || 'CONFIRMED',
+    cashfreeOrderId: row.cashfree_order_id || null,
+    cashfreePaymentId: row.cashfree_payment_id || null,
+    paidAt: row.paid_at || null,
+  };
+}
+
+// ---------- Normalized Events, Capacities & Cashfree Payment Storage ----------
+
+export async function syncEventsCatalogToDb(eventsArray) {
+  await ensureDbReady();
+  const list = Array.isArray(eventsArray) ? eventsArray : [];
+  const nowIso = new Date().toISOString();
+  const rows = list.map((ev) => ({
+    id: String(ev.id),
+    event_name: String(ev.title || ev.eventName || ev.id),
+    category: String(ev.category || 'Cultural'),
+    registration_fee: Number(ev.feeAmount || 0),
+    participation_type: String(ev.participationType || 'Individual'),
+    capacity: Math.max(1, Number(ev.capacity || 100)),
+    is_active: ev.isActive !== false,
+    updated_at: nowIso,
+  }));
+
+  if (useTestStore) {
+    const store = readTestStore();
+    store.events = rows;
+    writeTestStore(store);
+    return;
+  }
+
+  try {
+    if (rows.length > 0) {
+      const { error } = await supabase.from('events').upsert(rows, { onConflict: 'id' });
+      if (error && !String(error.message || '').includes('does not exist')) {
+        throw error;
+      }
+    }
+  } catch (err) {
+    // Allow graceful startup if SQL migration 002 hasn't been executed yet
+    console.warn('[SARVAM-DB] syncEventsCatalogToDb notice:', err?.message || err);
+  }
+}
+
+export async function listPublicEventsWithAvailability(eventsArray) {
+  await ensureDbReady();
+  const list = Array.isArray(eventsArray) ? eventsArray : [];
+  const counts = new Map();
+  let dbEventsMap = new Map();
+
+  if (useTestStore) {
+    const store = readTestStore();
+    for (const r of store.registrations) {
+      if ((r.registration_status || 'CONFIRMED') === 'CONFIRMED') {
+        counts.set(r.event_id, (counts.get(r.event_id) || 0) + 1);
+      }
+    }
+    dbEventsMap = new Map((store.events || []).map((e) => [e.id, e]));
+  } else {
+    const [{ data: regRows, error: regErr }, { data: evRows, error: evErr }] = await Promise.all([
+      supabase.from('registrations').select('event_id'),
+      supabase.from('events').select('id, registration_fee, capacity, is_active'),
+    ]);
+    if (regErr) throw regErr;
+    for (const row of regRows || []) {
+      counts.set(row.event_id, (counts.get(row.event_id) || 0) + 1);
+    }
+    if (!evErr && Array.isArray(evRows)) {
+      dbEventsMap = new Map(evRows.map((e) => [e.id, e]));
+    }
+  }
+
+  return list.map((ev) => {
+    const dbEv = dbEventsMap.get(ev.id);
+    const feeAmount =
+      dbEv && dbEv.registration_fee !== null && dbEv.registration_fee !== undefined
+        ? Number(dbEv.registration_fee)
+        : Number(ev.feeAmount || 0);
+    const capacity = Math.max(1, Number(dbEv?.capacity ?? ev.capacity ?? 100));
+    const isActive = dbEv?.is_active !== undefined ? Boolean(dbEv.is_active) : ev.isActive !== false;
+    const confirmedCount = counts.get(ev.id) || 0;
+    const slotsRemaining = Math.max(0, capacity - confirmedCount);
+
+    return {
+      ...ev,
+      feeAmount,
+      feeDisplay: feeAmount > 0 ? `₹${feeAmount}` : ev.feeDisplay || '₹0',
+      paymentRequired: feeAmount > 0,
+      capacity,
+      isActive,
+      confirmedCount,
+      slotsRemaining,
+    };
+  });
+}
+
+function mapOrderRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    registrationId: row.registration_id,
+    participantName: row.participant_name,
+    email: row.email,
+    phone: row.phone,
+    college: row.college,
+    department: row.department,
+    yearOfStudy: row.year_of_study,
+    totalAmount: Number(row.total_amount || 0),
+    paymentStatus: row.payment_status,
+    registrationStatus: row.registration_status,
+    idempotencyKey: row.idempotency_key || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapOrderEventRow(row) {
+  let teamDetails = {};
+  if (row.team_details && typeof row.team_details === 'object') {
+    teamDetails = row.team_details;
+  } else if (typeof row.team_details === 'string') {
+    try {
+      teamDetails = JSON.parse(row.team_details || '{}');
+    } catch {
+      teamDetails = {};
+    }
+  }
+  return {
+    id: Number(row.id),
+    registrationId: row.registration_id,
+    passCode: row.pass_code,
+    eventId: row.event_id,
+    eventName: row.event_name,
+    eventPrice: Number(row.event_price || 0),
+    teamDetails,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function mapPaymentRow(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    registrationId: row.registration_id,
+    cashfreeOrderId: row.cashfree_order_id,
+    cfOrderId: row.cf_order_id || null,
+    cashfreePaymentId: row.cashfree_payment_id || null,
+    paymentSessionId: row.payment_session_id || null,
+    amount: Number(row.amount || 0),
+    currency: row.currency || 'INR',
+    paymentStatus: row.payment_status,
+    paymentMethod: row.payment_method || null,
+    bankReference: row.bank_reference || null,
+    paymentMessage: row.payment_message || null,
+    paidAt: row.paid_at || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function findActivePendingOrderByIdempotencyKey(idempotencyKey) {
+  await ensureDbReady();
+  const cleanKey = String(idempotencyKey || '').trim();
+  if (!cleanKey) return null;
+
+  const freshnessCutoff = Date.now() - 12 * 60 * 1000;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const order = store.registration_orders.find(
+      (o) =>
+        o.idempotency_key === cleanKey &&
+        o.payment_status === 'PENDING' &&
+        new Date(o.created_at).getTime() >= freshnessCutoff
+    );
+    if (!order) return null;
+    const payment = store.payments.find((p) => p.registration_id === order.registration_id);
+    if (!payment?.payment_session_id || payment.payment_status !== 'PENDING') return null;
+    const events = store.registration_events.filter(
+      (e) => e.registration_id === order.registration_id
+    );
+    return {
+      order: mapOrderRow(order),
+      payment: mapPaymentRow(payment),
+      events: events.map(mapOrderEventRow),
+    };
+  }
+
+  const { data: order, error } = await supabase
+    .from('registration_orders')
+    .select('*')
+    .eq('idempotency_key', cleanKey)
+    .eq('payment_status', 'PENDING')
+    .maybeSingle();
+  if (error) throw error;
+  if (!order || new Date(order.created_at).getTime() < freshnessCutoff) return null;
+
+  const [{ data: payment, error: pErr }, { data: evRows, error: eErr }] = await Promise.all([
+    supabase
+      .from('payments')
+      .select('*')
+      .eq('registration_id', order.registration_id)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from('registration_events')
+      .select('*')
+      .eq('registration_id', order.registration_id)
+      .order('id', { ascending: true }),
+  ]);
+  if (pErr) throw pErr;
+  if (eErr) throw eErr;
+  if (!payment?.payment_session_id || payment.payment_status !== 'PENDING') return null;
+
+  return {
+    order: mapOrderRow(order),
+    payment: mapPaymentRow(payment),
+    events: (evRows || []).map(mapOrderEventRow),
+  };
+}
+
+export async function createPendingOrderBundle({ order, events, payment }) {
+  await ensureDbReady();
+
+  const dup = await checkDuplicateRegistration({
+    email: order.email,
+    mobile: order.phone,
+    eventIds: events.map((e) => e.eventId),
+  });
+  if (dup.duplicate) {
+    const matched = events.find((e) => e.eventId === dup.eventId);
+    const err = new Error(
+      dup.field === 'email'
+        ? `This email address is already registered for ${matched?.eventName || dup.eventId}.`
+        : `This mobile number is already registered for ${matched?.eventName || dup.eventId}.`
+    );
+    err.code = dup.field === 'email' ? 'DUPLICATE_EMAIL' : 'DUPLICATE_MOBILE';
+    err.eventId = dup.eventId;
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+  const orderRow = {
+    registration_id: order.registrationId,
+    participant_name: order.participantName,
+    email: order.email,
+    email_normalized: normalizeEmail(order.email),
+    phone: order.phone,
+    phone_normalized: normalizeMobile(order.phone),
+    college: order.college,
+    department: order.department,
+    year_of_study: order.yearOfStudy,
+    total_amount: Number(order.totalAmount),
+    payment_status: 'PENDING',
+    registration_status: 'PENDING',
+    idempotency_key: order.idempotencyKey || null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  const eventRows = events.map((ev) => ({
+    registration_id: order.registrationId,
+    pass_code: ev.passCode,
+    event_id: ev.eventId,
+    event_name: ev.eventName,
+    event_price: Number(ev.eventPrice),
+    team_details: ev.teamDetails || {},
+    status: 'PENDING',
+    created_at: nowIso,
+  }));
+
+  const paymentRow = {
+    registration_id: order.registrationId,
+    cashfree_order_id: payment.cashfreeOrderId,
+    cf_order_id: null,
+    cashfree_payment_id: null,
+    payment_session_id: payment.paymentSessionId || null,
+    amount: Number(payment.amount),
+    currency: 'INR',
+    payment_status: 'PENDING',
+    payment_method: null,
+    bank_reference: null,
+    payment_message: null,
+    webhook_payload_json: null,
+    paid_at: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  if (useTestStore) {
+    const store = readTestStore();
+    store.seq.registration_orders += 1;
+    store.registration_orders.push({ id: store.seq.registration_orders, ...orderRow });
+    for (const er of eventRows) {
+      store.seq.registration_events += 1;
+      store.registration_events.push({ id: store.seq.registration_events, ...er });
+    }
+    store.seq.payments += 1;
+    store.payments.push({ id: store.seq.payments, ...paymentRow });
+    writeTestStore(store);
+    return;
+  }
+
+  const { error: oErr } = await supabase.from('registration_orders').insert(orderRow);
+  if (oErr) throw oErr;
+
+  const { error: eErr } = await supabase.from('registration_events').insert(eventRows);
+  if (eErr) throw eErr;
+
+  const { error: pErr } = await supabase.from('payments').insert(paymentRow);
+  if (pErr) throw pErr;
+}
+
+export async function updatePendingOrderCashfreeSession({
+  cashfreeOrderId,
+  cfOrderId = null,
+  paymentSessionId = null,
+  paymentStatus = 'PENDING',
+  paymentMessage = null,
+}) {
+  await ensureDbReady();
+  const nowIso = new Date().toISOString();
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const pay = store.payments.find((p) => p.cashfree_order_id === cashfreeOrderId);
+    if (pay) {
+      if (cfOrderId) pay.cf_order_id = cfOrderId;
+      if (paymentSessionId) pay.payment_session_id = paymentSessionId;
+      if (paymentStatus) pay.payment_status = paymentStatus;
+      if (paymentMessage) pay.payment_message = paymentMessage;
+      pay.updated_at = nowIso;
+    }
+    if (paymentStatus && paymentStatus !== 'PENDING') {
+      const ord = store.registration_orders.find(
+        (o) => o.registration_id === pay?.registration_id
+      );
+      if (ord && ord.payment_status !== 'PAID') {
+        ord.payment_status = paymentStatus;
+        ord.registration_status = paymentStatus === 'FAILED' ? 'FAILED' : 'CANCELLED';
+        ord.updated_at = nowIso;
+      }
+    }
+    writeTestStore(store);
+    return;
+  }
+
+  const { data: updatedPay, error: pErr } = await supabase
+    .from('payments')
+    .update({
+      ...(cfOrderId ? { cf_order_id: cfOrderId } : {}),
+      ...(paymentSessionId ? { payment_session_id: paymentSessionId } : {}),
+      payment_status: paymentStatus,
+      ...(paymentMessage ? { payment_message: paymentMessage } : {}),
+      updated_at: nowIso,
+    })
+    .eq('cashfree_order_id', cashfreeOrderId)
+    .select('registration_id')
+    .maybeSingle();
+  if (pErr) throw pErr;
+
+  if (updatedPay && paymentStatus && paymentStatus !== 'PENDING') {
+    await supabase
+      .from('registration_orders')
+      .update({
+        payment_status: paymentStatus,
+        registration_status: paymentStatus === 'FAILED' ? 'FAILED' : 'CANCELLED',
+        updated_at: nowIso,
+      })
+      .eq('registration_id', updatedPay.registration_id)
+      .neq('payment_status', 'PAID');
+  }
+}
+
+export async function getOrderBundleByOrderId(cashfreeOrderId) {
+  await ensureDbReady();
+  const cleanOrderId = String(cashfreeOrderId || '').trim();
+  if (!cleanOrderId) return null;
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const pay = store.payments.find((p) => p.cashfree_order_id === cleanOrderId);
+    if (!pay) return null;
+    const ord = store.registration_orders.find((o) => o.registration_id === pay.registration_id);
+    if (!ord) return null;
+    const evs = store.registration_events.filter(
+      (e) => e.registration_id === pay.registration_id
+    );
+    const passes = store.registrations.filter(
+      (r) => r.cashfree_order_id === cleanOrderId || r.bundle_code === ord.registration_id
+    );
+    return {
+      order: mapOrderRow(ord),
+      payment: mapPaymentRow(pay),
+      events: evs.map(mapOrderEventRow),
+      passes: passes.map(mapRegistrationRow),
+    };
+  }
+
+  const { data: pay, error: pErr } = await supabase
+    .from('payments')
+    .select('*')
+    .eq('cashfree_order_id', cleanOrderId)
+    .maybeSingle();
+  if (pErr) throw pErr;
+  if (!pay) return null;
+
+  const [{ data: ord, error: oErr }, { data: evs, error: eErr }, { data: passes, error: rErr }] =
+    await Promise.all([
+      supabase
+        .from('registration_orders')
+        .select('*')
+        .eq('registration_id', pay.registration_id)
+        .maybeSingle(),
+      supabase
+        .from('registration_events')
+        .select('*')
+        .eq('registration_id', pay.registration_id)
+        .order('id', { ascending: true }),
+      supabase
+        .from('registrations')
+        .select('*')
+        .eq('cashfree_order_id', cleanOrderId)
+        .order('id', { ascending: true }),
+    ]);
+
+  if (oErr) throw oErr;
+  if (eErr) throw eErr;
+  if (rErr) throw rErr;
+  if (!ord) return null;
+
+  return {
+    order: mapOrderRow(ord),
+    payment: mapPaymentRow(pay),
+    events: (evs || []).map(mapOrderEventRow),
+    passes: (passes || []).map(mapRegistrationRow),
+  };
+}
+
+export async function finalizeVerifiedOrderPayment({
+  cashfreeOrderId,
+  cashfreePaymentId,
+  paymentMethod,
+  bankReference = null,
+  paymentMessage = 'Payment Verified by Cashfree',
+  webhookPayload = null,
+  paidAt = new Date().toISOString(),
+  eventsMap = new Map(),
+}) {
+  await ensureDbReady();
+  const bundle = await getOrderBundleByOrderId(cashfreeOrderId);
+  if (!bundle) {
+    const err = new Error(`Order ${cashfreeOrderId} was not found.`);
+    err.code = 'ORDER_NOT_FOUND';
+    throw err;
+  }
+
+  if (
+    bundle.order.paymentStatus === 'PAID' &&
+    bundle.order.registrationStatus === 'CONFIRMED' &&
+    bundle.passes.length > 0
+  ) {
+    return { alreadyConfirmed: true, ...bundle };
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanPaidAt = paidAt || nowIso;
+
+  const passRows = bundle.events.map((ev) => {
+    const catalogEv = eventsMap.get(ev.eventId);
+    const teamMembers = Array.isArray(ev.teamDetails?.teamMembers)
+      ? ev.teamDetails.teamMembers
+      : [];
+    return {
+      registration_code: ev.passCode,
+      student_name: bundle.order.participantName,
+      college_name: bundle.order.college,
+      department: bundle.order.department,
+      year_of_study: bundle.order.yearOfStudy,
+      email: bundle.order.email,
+      email_normalized: normalizeEmail(bundle.order.email),
+      mobile: bundle.order.phone,
+      mobile_normalized: normalizeMobile(bundle.order.phone),
+      event_id: ev.eventId,
+      event_title: ev.eventName || catalogEv?.title || ev.eventId,
+      team_name: ev.teamDetails?.teamName || null,
+      team_members_json: teamMembers,
+      payment_status: 'PAID',
+      payment_method: paymentMethod || 'Cashfree Online',
+      payment_reference: cashfreePaymentId || cashfreeOrderId,
+      fee_amount: Number(ev.eventPrice || 0),
+      created_at: nowIso,
+      bundle_code: bundle.order.registrationId,
+      registration_status: 'CONFIRMED',
+      cashfree_order_id: cashfreeOrderId,
+      cashfree_payment_id: cashfreePaymentId || null,
+      paid_at: cleanPaidAt,
+    };
+  });
+
+  if (useTestStore) {
+    const store = readTestStore();
+    const pay = store.payments.find((p) => p.cashfree_order_id === cashfreeOrderId);
+    if (pay) {
+      pay.payment_status = 'PAID';
+      pay.cashfree_payment_id = cashfreePaymentId || pay.cashfree_payment_id;
+      pay.payment_method = paymentMethod || pay.payment_method;
+      pay.bank_reference = bankReference || pay.bank_reference;
+      pay.payment_message = paymentMessage;
+      if (webhookPayload) pay.webhook_payload_json = webhookPayload;
+      pay.paid_at = pay.paid_at || cleanPaidAt;
+      pay.updated_at = nowIso;
+    }
+
+    const ord = store.registration_orders.find(
+      (o) => o.registration_id === bundle.order.registrationId
+    );
+    if (ord) {
+      ord.payment_status = 'PAID';
+      ord.registration_status = 'CONFIRMED';
+      ord.updated_at = nowIso;
+    }
+
+    for (const evRow of store.registration_events) {
+      if (evRow.registration_id === bundle.order.registrationId) {
+        evRow.status = 'CONFIRMED';
+      }
+    }
+
+    for (const pRow of passRows) {
+      const existingIdx = store.registrations.findIndex(
+        (r) => r.registration_code === pRow.registration_code
+      );
+      if (existingIdx === -1) {
+        store.seq.registrations += 1;
+        store.registrations.push({
+          id: store.seq.registrations,
+          ...pRow,
+          checked_in_at: null,
+          checked_in_by: null,
+        });
+      }
+    }
+
+    writeTestStore(store);
+    const updated = await getOrderBundleByOrderId(cashfreeOrderId);
+    return { alreadyConfirmed: false, ...updated };
+  }
+
+  // Upsert confirmed event passes first (respecting unique constraints cleanly)
+  if (passRows.length > 0) {
+    const { error: regErr } = await supabase
+      .from('registrations')
+      .upsert(passRows, { onConflict: 'registration_code', ignoreDuplicates: true });
+    if (regErr) throw regErr;
+  }
+
+  const [{ error: pErr }, { error: oErr }, { error: eErr }] = await Promise.all([
+    supabase
+      .from('payments')
+      .update({
+        payment_status: 'PAID',
+        ...(cashfreePaymentId ? { cashfree_payment_id: cashfreePaymentId } : {}),
+        ...(paymentMethod ? { payment_method: paymentMethod } : {}),
+        ...(bankReference ? { bank_reference: bankReference } : {}),
+        payment_message: paymentMessage,
+        ...(webhookPayload ? { webhook_payload_json: webhookPayload } : {}),
+        paid_at: cleanPaidAt,
+        updated_at: nowIso,
+      })
+      .eq('cashfree_order_id', cashfreeOrderId),
+    supabase
+      .from('registration_orders')
+      .update({
+        payment_status: 'PAID',
+        registration_status: 'CONFIRMED',
+        updated_at: nowIso,
+      })
+      .eq('registration_id', bundle.order.registrationId),
+    supabase
+      .from('registration_events')
+      .update({ status: 'CONFIRMED' })
+      .eq('registration_id', bundle.order.registrationId),
+  ]);
+
+  if (pErr) throw pErr;
+  if (oErr) throw oErr;
+  if (eErr) throw eErr;
+
+  const updated = await getOrderBundleByOrderId(cashfreeOrderId);
+  return { alreadyConfirmed: false, ...updated };
+}
+
+export async function listAdminPaymentsOverview({
+  paymentStatus = 'ALL',
+  eventId = 'all',
+  q = '',
+} = {}) {
+  await ensureDbReady();
+  const statusFilter = String(paymentStatus || 'ALL').toUpperCase();
+  const queryText = String(q || '').trim().toLowerCase();
+
+  let allOrders = [];
+  let allEvents = [];
+  let allPayments = [];
+
+  if (useTestStore) {
+    const store = readTestStore();
+    allOrders = store.registration_orders.map(mapOrderRow);
+    allEvents = store.registration_events.map(mapOrderEventRow);
+    allPayments = store.payments.map(mapPaymentRow);
+  } else {
+    const [oRes, eRes, pRes] = await Promise.all([
+      supabase.from('registration_orders').select('*').order('id', { ascending: false }),
+      supabase.from('registration_events').select('*').order('id', { ascending: true }),
+      supabase.from('payments').select('*').order('id', { ascending: false }),
+    ]);
+    if (oRes.error) throw oRes.error;
+    if (eRes.error) throw eRes.error;
+    if (pRes.error) throw pRes.error;
+    allOrders = (oRes.data || []).map(mapOrderRow);
+    allEvents = (eRes.data || []).map(mapOrderEventRow);
+    allPayments = (pRes.data || []).map(mapPaymentRow);
+  }
+
+  const eventsByReg = new Map();
+  for (const ev of allEvents) {
+    if (!eventsByReg.has(ev.registrationId)) eventsByReg.set(ev.registrationId, []);
+    eventsByReg.get(ev.registrationId).push(ev);
+  }
+
+  const paymentByReg = new Map();
+  for (const pay of allPayments) {
+    if (!paymentByReg.has(pay.registrationId)) {
+      paymentByReg.set(pay.registrationId, pay);
+    }
+  }
+
+  // Metrics across ALL orders cleanly
+  let totalRevenue = 0;
+  let paidOrders = 0;
+  let pendingOrders = 0;
+  let failedOrders = 0;
+  const eventStatsMap = new Map();
+
+  const enrichedOrders = allOrders.map((ord) => {
+    const evs = eventsByReg.get(ord.registrationId) || [];
+    const pay = paymentByReg.get(ord.registrationId) || null;
+
+    if (ord.paymentStatus === 'PAID') {
+      totalRevenue += Number(ord.totalAmount || 0);
+      paidOrders += 1;
+      for (const ev of evs) {
+        const prev = eventStatsMap.get(ev.eventId) || {
+          eventId: ev.eventId,
+          eventName: ev.eventName,
+          confirmedCount: 0,
+          revenue: 0,
+        };
+        prev.confirmedCount += 1;
+        prev.revenue += Number(ev.eventPrice || 0);
+        eventStatsMap.set(ev.eventId, prev);
+      }
+    } else if (ord.paymentStatus === 'PENDING') {
+      pendingOrders += 1;
+    } else {
+      failedOrders += 1;
+    }
+
+    return {
+      ...ord,
+      events: evs,
+      payment: pay,
+    };
+  });
+
+  const filteredOrders = enrichedOrders.filter((item) => {
+    if (statusFilter !== 'ALL' && item.paymentStatus !== statusFilter) return false;
+    if (eventId && eventId !== 'all' && !item.events.some((e) => e.eventId === eventId)) {
+      return false;
+    }
+    if (!queryText) return true;
+    return [
+      item.registrationId,
+      item.participantName,
+      item.email,
+      item.phone,
+      item.college,
+      item.payment?.cashfreeOrderId || '',
+      item.payment?.cashfreePaymentId || '',
+      item.payment?.bankReference || '',
+      ...item.events.map((e) => e.eventName),
+    ].some((val) => String(val || '').toLowerCase().includes(queryText));
+  });
+
+  return {
+    metrics: {
+      totalRevenue,
+      totalOrders: enrichedOrders.length,
+      paidOrders,
+      pendingOrders,
+      failedOrders,
+      confirmedParticipants: paidOrders,
+      eventRevenueBreakdown: Array.from(eventStatsMap.values()).sort(
+        (a, b) => b.revenue - a.revenue
+      ),
+    },
+    orders: filteredOrders,
   };
 }
 
@@ -803,7 +1579,8 @@ export async function getPublicStats() {
 
   const { count, error } = await supabase
     .from('registrations')
-    .select('id', { count: 'exact', head: true });
+    .select('id', { count: 'exact' })
+    .limit(1);
   if (error) throw error;
   return { totalRegistrations: Number(count || 0) };
 }
@@ -969,7 +1746,10 @@ export async function isIpQuarantined(ipAddress) {
       .select('ip_address, reason, hit_count, blocked_until, created_at')
       .eq('ip_address', cleanIp)
       .maybeSingle();
-    if (error) throw error;
+    if (error) {
+      if (isMissingTableError(error)) return { blocked: false };
+      throw error;
+    }
     row = data;
   }
 
@@ -1043,16 +1823,20 @@ export async function recordSecurityEvent({
   }
 
   const { error: insErr } = await supabase.from('security_events').insert(eventRow);
-  if (insErr) throw insErr;
+  if (insErr) {
+    if (isMissingTableError(insErr)) return { autoBlocked: false };
+    throw insErr;
+  }
 
   if ((severity === 'high' || severity === 'critical') && safeIp !== 'unknown') {
     const windowIso = new Date(now - THREAT_WINDOW_MS).toISOString();
     const { count, error: cntErr } = await supabase
       .from('security_events')
-      .select('id', { count: 'exact', head: true })
+      .select('id', { count: 'exact' })
       .eq('ip_address', safeIp)
       .in('severity', ['high', 'critical'])
-      .gte('created_at', windowIso);
+      .gte('created_at', windowIso)
+      .limit(1);
     if (cntErr) throw cntErr;
 
     const threatCount = Number(count || 0);
@@ -1170,18 +1954,21 @@ export async function getSecurityOverview(limit = 40) {
     ] = await Promise.all([
       supabase
         .from('security_events')
-        .select('id', { count: 'exact', head: true })
-        .gte('created_at', cutoff24h),
+        .select('id', { count: 'exact' })
+        .gte('created_at', cutoff24h)
+        .limit(1),
       supabase
         .from('security_events')
-        .select('id', { count: 'exact', head: true })
+        .select('id', { count: 'exact' })
         .eq('severity', 'critical')
-        .gte('created_at', cutoff24h),
+        .gte('created_at', cutoff24h)
+        .limit(1),
       supabase
         .from('security_events')
-        .select('id', { count: 'exact', head: true })
+        .select('id', { count: 'exact' })
         .eq('severity', 'high')
-        .gte('created_at', cutoff24h),
+        .gte('created_at', cutoff24h)
+        .limit(1),
       supabase
         .from('blocked_ips')
         .select('ip_address, reason, hit_count, blocked_until, created_at')

@@ -395,7 +395,8 @@ export function createPreBodySecurityMiddleware(allowedOrigins) {
 
 export async function postBodyWafMiddleware(req, res, next) {
   try {
-    if (!req.path.startsWith('/api') || req.body === undefined) {
+    // Cashfree server-to-server webhooks are authenticated via raw-body HMAC signature verification
+    if (!req.path.startsWith('/api') || req.body === undefined || req.path === '/api/payments/webhook') {
       return next();
     }
 

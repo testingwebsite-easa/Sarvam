@@ -1,7 +1,46 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { dataDir, getAdminUser } from './db.js';
+import { fromSupabaseUrl } from '@supabase/server';
+import { verifyCredentials } from '@supabase/server/core';
+import { dataDir, getAdminUser, verifySupabaseAccessToken } from './db.js';
+
+const ORGANIZER_ROLES = new Set(['organizer', 'admin', 'super_admin']);
+
+function getConfiguredOrganizerEmails() {
+  const raw = [process.env.ADMIN_ORGANIZER_EMAILS, process.env.ADMIN_EMAIL]
+    .filter(Boolean)
+    .join(',');
+  return new Set(
+    raw
+      .split(',')
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+export function extractBearerToken(req) {
+  const header = String(req.headers.authorization || '').trim();
+  if (!header.toLowerCase().startsWith('bearer ')) return '';
+  return header.slice(7).trim();
+}
+
+export function isAuthorizedSupabaseOrganizer(user) {
+  if (!user) return false;
+  // Authorization must only read server-managed app_metadata (never user_metadata)
+  const appRole = String(user.app_metadata?.role || '')
+    .trim()
+    .toLowerCase();
+  if (ORGANIZER_ROLES.has(appRole)) return true;
+
+  const email = String(user.email || '')
+    .trim()
+    .toLowerCase();
+  if (email && user.email_confirmed_at && getConfiguredOrganizerEmails().has(email)) {
+    return true;
+  }
+  return false;
+}
 
 export const SESSION_COOKIE_NAME = 'sarvam_admin_session';
 export const CSRF_COOKIE_NAME = 'sarvam_csrf';
@@ -166,16 +205,121 @@ export async function verifyActiveSession(cookieHeader) {
   return adminUser;
 }
 
+export async function verifySupabaseBearerToken(bearerToken, envOverrides) {
+  const token = String(bearerToken || '').trim();
+  if (!token) return { user: null, error: null };
+
+  const targetUrl = String(envOverrides?.url || process.env.SUPABASE_URL || '').trim();
+  if (targetUrl) {
+    const { data, error } = await verifyCredentials(
+      { token, apikey: null },
+      {
+        auth: 'user',
+        issuer: fromSupabaseUrl(targetUrl),
+        audience: 'authenticated',
+        ...(envOverrides ? { env: envOverrides } : {}),
+      }
+    );
+
+    if (!error && data?.userClaims) {
+      let emailConfirmedAt = null;
+      // Only query Auth Admin API for email_confirmed_at when allowlist fallback is needed
+      if (!data.userClaims.appMetadata?.role && getConfiguredOrganizerEmails().size > 0) {
+        const fullUser = await verifySupabaseAccessToken(token);
+        if (fullUser) {
+          return { user: fullUser, error: null };
+        }
+      }
+      return {
+        user: {
+          id: data.userClaims.id,
+          email: data.userClaims.email || '',
+          role: data.userClaims.role,
+          app_metadata: data.userClaims.appMetadata || {},
+          user_metadata: data.userClaims.userMetadata || {},
+          email_confirmed_at: emailConfirmedAt,
+        },
+        error: null,
+      };
+    }
+
+    if (error && error.code !== 'JWKS_NOT_CONFIGURED' && error.code !== 'MISSING_SUPABASE_URL') {
+      return { user: null, error };
+    }
+  }
+
+  const fallbackUser = await verifySupabaseAccessToken(token);
+  return { user: fallbackUser, error: fallbackUser ? null : { code: 'INVALID_JWT' } };
+}
+
+export async function resolveRequestAuth(req) {
+  const bearerToken = extractBearerToken(req);
+  if (bearerToken) {
+    const { user: sbUser, error } = await verifySupabaseBearerToken(bearerToken);
+    if (!sbUser) {
+      return {
+        authenticated: false,
+        authorized: false,
+        authProvider: 'supabase',
+        user: null,
+        errorCode: error?.code || 'INVALID_TOKEN',
+      };
+    }
+
+    const authorized = isAuthorizedSupabaseOrganizer(sbUser);
+    const appRole = String(sbUser.app_metadata?.role || '').trim();
+    return {
+      authenticated: true,
+      authorized,
+      authProvider: 'supabase',
+      accessToken: bearerToken,
+      user: {
+        id: sbUser.id,
+        email: sbUser.email || '',
+        username: sbUser.app_metadata?.username || sbUser.email || 'organizer',
+        role: authorized ? appRole || 'Organizer' : 'Participant',
+        authProvider: 'supabase',
+        tokenVersion: 1,
+      },
+    };
+  }
+
+  const adminUser = await verifyActiveSession(req.headers.cookie);
+  if (!adminUser) {
+    return {
+      authenticated: false,
+      authorized: false,
+      authProvider: 'session',
+      user: null,
+    };
+  }
+
+  return {
+    authenticated: true,
+    authorized: true,
+    authProvider: 'session',
+    user: {
+      ...adminUser,
+      authProvider: 'session',
+    },
+  };
+}
+
 export async function getOptionalAdmin(req) {
-  return verifyActiveSession(req.headers.cookie);
+  const auth = await resolveRequestAuth(req);
+  return auth.authorized ? auth.user : null;
 }
 
 export async function requireAdmin(req, res, next) {
   try {
-    const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[SESSION_COOKIE_NAME];
-    const session = verifySessionToken(token);
-    if (!session) {
+    const auth = await resolveRequestAuth(req);
+    if (!auth.authenticated) {
+      if (auth.authProvider === 'session') {
+        const cookies = parseCookies(req.headers.cookie);
+        if (cookies[SESSION_COOKIE_NAME]) {
+          clearSessionCookie(res);
+        }
+      }
       return res.status(401).json({
         ok: false,
         code: 'UNAUTHORIZED',
@@ -183,17 +327,18 @@ export async function requireAdmin(req, res, next) {
       });
     }
 
-    const adminUser = await getAdminUser(session.u);
-    if (!adminUser || Number(session.v || 1) !== Number(adminUser.tokenVersion || 1)) {
-      clearSessionCookie(res);
-      return res.status(401).json({
+    if (!auth.authorized) {
+      return res.status(403).json({
         ok: false,
-        code: 'UNAUTHORIZED',
-        message: 'Session revoked or expired. Please sign in again.',
+        code: 'FORBIDDEN',
+        message:
+          'Signed-in account does not have organizer permissions (app_metadata.role = "organizer" required).',
       });
     }
 
-    req.adminUser = adminUser;
+    req.adminUser = auth.user;
+    req.authProvider = auth.authProvider;
+    req.supabaseAccessToken = auth.accessToken || '';
     return next();
   } catch (err) {
     return next(err);

@@ -14,35 +14,53 @@ import {
   checkLoginLockout,
   clearLoginFailures,
   createInquiryRecord,
-  createRegistrationRecords,
+  createPendingOrderBundle,
   deleteRegistrationById,
+  findActivePendingOrderByIdempotencyKey,
+  finalizeVerifiedOrderPayment,
   getDbInfo,
+  getOrderBundleByOrderId,
   getPublicStats,
   getRegistrationByCode,
   getSecurityOverview,
   getStoredContent,
+  isMissingTableError,
+  isPermissionDeniedError,
+  listAdminPaymentsOverview,
   listInquiries,
+  listPublicEventsWithAvailability,
   listRegistrations,
   markRegistrationCheckedIn,
   recordLoginFailure,
   recordSecurityEvent,
   revokeAdminSessions,
+  revokeSupabaseOtherSessions,
   seedAdminIfEmpty,
   setStoredContent,
+  syncEventsCatalogToDb,
   unblockIpAddress,
+  updatePendingOrderCashfreeSession,
 } from './db.js';
+import {
+  createCashfreeOrder,
+  fetchCashfreeOrder,
+  fetchCashfreeOrderPayments,
+  getCashfreeConfig,
+  summarizeCashfreePaymentMethod,
+  verifyCashfreeWebhookSignature,
+} from './cashfree.js';
 import {
   CSRF_COOKIE_NAME,
   clearSessionCookie,
   createSessionToken,
-  getOptionalAdmin,
   parseCookies,
   requireAdmin,
+  resolveRequestAuth,
   setCsrfCookie,
   setSessionCookie,
 } from './auth.js';
 import {
-  buildRegistrationSchema,
+  buildCheckoutOrderSchema,
   changePasswordSchema,
   createUniqueEventSlug,
   defaultEventsCatalog,
@@ -54,6 +72,7 @@ import {
   passCheckInSchema,
   scheduleUpdateSchema,
   unblockIpSchema,
+  verifyOrderSchema,
 } from './validation.js';
 import {
   createPreBodySecurityMiddleware,
@@ -92,23 +111,96 @@ const allowedOrigins = new Set([
   `http://127.0.0.1:${LB_PORT}`,
 ]);
 
+const seedEventsById = new Map(defaultEventsCatalog.events.map((e) => [e.id, e]));
+
+function mergeSeedPricingDefaults(storedEvents) {
+  const list = Array.isArray(storedEvents) ? storedEvents : [];
+  if (list.length === 0) return defaultEventsCatalog.events;
+  const allUnpriced = list.every((ev) => ev.feeAmount === null || ev.feeAmount === undefined);
+  return list.map((ev) => {
+    const seedEv = seedEventsById.get(ev.id);
+    return {
+      ...ev,
+      feeAmount:
+        allUnpriced && seedEv
+          ? seedEv.feeAmount
+          : ev.feeAmount !== undefined
+          ? ev.feeAmount
+          : seedEv?.feeAmount ?? 0,
+      feeDisplay:
+        allUnpriced && seedEv
+          ? seedEv.feeDisplay
+          : ev.feeDisplay || (ev.feeAmount ? `₹${ev.feeAmount}` : '₹0'),
+      paymentRequired:
+        allUnpriced && seedEv ? Boolean(seedEv.paymentRequired) : Number(ev.feeAmount || 0) > 0,
+      capacity: ev.capacity ?? seedEv?.capacity ?? 100,
+      isActive: ev.isActive !== undefined ? Boolean(ev.isActive) : true,
+    };
+  });
+}
+
 let bootstrapPromise = null;
+let bootstrapCompleted = false;
+let lastSchemaWarnTime = 0;
+
 export function ensureServerBootstrapped() {
+  if (bootstrapCompleted) return Promise.resolve(true);
   if (!bootstrapPromise) {
     bootstrapPromise = (async () => {
-      await seedAdminIfEmpty(
-        process.env.ADMIN_USERNAME || 'admin',
-        process.env.ADMIN_PASSWORD || 'sarvam2027admin'
-      );
-      await getStoredContent('events', defaultEventsCatalog.events);
-      await getStoredContent('schedule', defaultScheduleData);
+      try {
+        await seedAdminIfEmpty(
+          process.env.ADMIN_USERNAME || 'admin',
+          process.env.ADMIN_PASSWORD || 'sarvam2027admin'
+        );
+        const rawEvents = await getStoredContent('events', defaultEventsCatalog.events);
+        const mergedEvents = mergeSeedPricingDefaults(rawEvents);
+        if (JSON.stringify(rawEvents) !== JSON.stringify(mergedEvents)) {
+          await setStoredContent('events', mergedEvents);
+        }
+        await syncEventsCatalogToDb(mergedEvents);
+        await getStoredContent('schedule', defaultScheduleData);
+        bootstrapCompleted = true;
+        return true;
+      } catch (err) {
+        bootstrapPromise = null;
+        if (isMissingTableError(err)) {
+          const now = Date.now();
+          if (now - lastSchemaWarnTime > 30000) {
+            lastSchemaWarnTime = now;
+            if (isPermissionDeniedError(err)) {
+              console.warn(
+                '\n[SARVAM-DB] Supabase permission denied (42501) for service_role. Run the GRANT statements in supabase/schema.sql in Supabase Dashboard -> SQL Editor.\n'
+              );
+            } else {
+              console.warn(
+                '\n[SARVAM-DB] Supabase tables not found (PGRST205). Run supabase/schema.sql in Supabase Dashboard -> SQL Editor (then reload schema cache).\n'
+              );
+            }
+          }
+          return false;
+        }
+        throw err;
+      }
     })();
   }
   return bootstrapPromise;
 }
 
 async function getLiveEvents() {
-  return getStoredContent('events', defaultEventsCatalog.events);
+  try {
+    const stored = await getStoredContent('events', defaultEventsCatalog.events);
+    const merged = mergeSeedPricingDefaults(stored);
+    return await listPublicEventsWithAvailability(merged);
+  } catch (err) {
+    if (isMissingTableError(err)) {
+      return defaultEventsCatalog.events.map((ev) => ({
+        ...ev,
+        confirmedCount: 0,
+        slotsRemaining: Number(ev.capacity || 100),
+      }));
+    }
+    throw err;
+  }
 }
 
 async function getLiveEventsMap() {
@@ -117,7 +209,14 @@ async function getLiveEventsMap() {
 }
 
 async function getLiveSchedule() {
-  return getStoredContent('schedule', defaultScheduleData);
+  try {
+    return await getStoredContent('schedule', defaultScheduleData);
+  } catch (err) {
+    if (isMissingTableError(err)) {
+      return defaultScheduleData;
+    }
+    throw err;
+  }
 }
 
 app.disable('x-powered-by');
@@ -137,6 +236,27 @@ app.use((_req, res, next) => {
   next();
 });
 
+function getSupabaseConnectSources() {
+  const candidates = [process.env.SUPABASE_URL, process.env.VITE_SUPABASE_URL]
+    .map((val) => String(val || '').trim())
+    .filter(Boolean);
+  const sources = new Set(["'self'"]);
+  for (const rawUrl of candidates) {
+    try {
+      const parsed = new URL(rawUrl);
+      sources.add(parsed.origin);
+      if (parsed.protocol === 'https:') {
+        sources.add(`wss://${parsed.host}`);
+      } else if (parsed.protocol === 'http:') {
+        sources.add(`ws://${parsed.host}`);
+      }
+    } catch {
+      // Ignore malformed optional URL
+    }
+  }
+  return Array.from(sources);
+}
+
 app.use(
   helmet({
     strictTransportSecurity: process.env.ENABLE_HSTS === 'true',
@@ -148,14 +268,39 @@ app.use(
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'"],
+        scriptSrc: ["'self'", 'https://sdk.cashfree.com'],
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-        imgSrc: ["'self'", 'data:', 'blob:'],
-        connectSrc: ["'self'"],
+        imgSrc: [
+          "'self'",
+          'data:',
+          'blob:',
+          'https://sdk.cashfree.com',
+          'https://sandbox.cashfree.com',
+          'https://payments.cashfree.com',
+        ],
+        connectSrc: [
+          ...getSupabaseConnectSources(),
+          'https://sdk.cashfree.com',
+          'https://sandbox.cashfree.com',
+          'https://api.cashfree.com',
+          'https://payments.cashfree.com',
+        ],
+        frameSrc: [
+          "'self'",
+          'https://sdk.cashfree.com',
+          'https://sandbox.cashfree.com',
+          'https://api.cashfree.com',
+          'https://payments.cashfree.com',
+        ],
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
-        formAction: ["'self'"],
+        formAction: [
+          "'self'",
+          'https://sandbox.cashfree.com',
+          'https://api.cashfree.com',
+          'https://payments.cashfree.com',
+        ],
         frameAncestors: ["'none'"],
         upgradeInsecureRequests: null,
       },
@@ -165,10 +310,13 @@ app.use(
 );
 
 app.use((req, res, next) => {
-  const isAdminUi = req.path === '/admin' || req.path.startsWith('/admin/');
+  const isAdminUi =
+    req.path === '/admin' || req.path.startsWith('/admin/') || req.path === '/login';
   res.setHeader(
     'Permissions-Policy',
-    `${isAdminUi ? 'camera=(self)' : 'camera=()'}, microphone=(), geolocation=(), payment=(), usb=()`
+    `${
+      isAdminUi ? 'camera=(self)' : 'camera=()'
+    }, microphone=(), geolocation=(), payment=(self "https://sdk.cashfree.com" "https://sandbox.cashfree.com" "https://api.cashfree.com" "https://payments.cashfree.com"), usb=()`
   );
   if (req.path.startsWith('/api/admin') || isAdminUi) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -190,7 +338,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, X-CSRF-Token, X-Requested-With'
+      'Content-Type, Authorization, X-CSRF-Token, X-Requested-With'
     );
   }
 
@@ -200,7 +348,17 @@ app.use((req, res, next) => {
   return next();
 });
 
-app.use(express.json({ limit: '64kb', strict: true }));
+app.use(
+  express.json({
+    limit: '64kb',
+    strict: true,
+    verify: (req, _res, buf) => {
+      if (req.originalUrl?.split('?')[0] === '/api/payments/webhook') {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 app.use(postBodyWafMiddleware);
 
 function clientIpKeyGenerator(req) {
@@ -325,10 +483,240 @@ app.get('/api/registrations/check', checkLimiter, async (req, res) => {
   });
 });
 
-app.post('/api/registrations', writeLimiter, async (req, res) => {
+function buildPassResponseFromRecord(pass, eventsMap, totalAmount) {
+  const ev = eventsMap.get(pass.eventId) || {};
+  const teamCount = pass.teamName ? 1 + (pass.teamMembers?.length || 0) : 1;
+  return {
+    ...pass,
+    category: ev.category || 'Competition',
+    accent: ev.accent || '#7938FF',
+    participationType: ev.participationType || 'Individual',
+    teamCount,
+    totalPaidAmount: totalAmount,
+    feeDisplay: Number(pass.feeAmount) > 0 ? `₹${pass.feeAmount}` : ev.feeDisplay || '₹0',
+    venue: ev.venue || 'EASA Campus Arena',
+    scheduleDay: ev.scheduleDay || 'SARVAM 2027',
+    timeSlot: ev.timeSlot || '',
+  };
+}
+
+function buildVerifiedReceiptData(bundle) {
+  if (!bundle?.order || bundle.order.paymentStatus !== 'PAID') return null;
+  return {
+    registrationId: bundle.order.registrationId,
+    cashfreeOrderId: bundle.payment?.cashfreeOrderId || '',
+    cashfreePaymentId: bundle.payment?.cashfreePaymentId || '',
+    bankReference: bundle.payment?.bankReference || '',
+    participantName: bundle.order.participantName,
+    college: bundle.order.college,
+    department: bundle.order.department,
+    yearOfStudy: bundle.order.yearOfStudy,
+    email: bundle.order.email,
+    phone: bundle.order.phone,
+    totalAmount: Number(bundle.order.totalAmount || bundle.payment?.amount || 0),
+    currency: bundle.payment?.currency || 'INR',
+    paymentMethod: bundle.payment?.paymentMethod || 'Cashfree Online',
+    paymentStatus: 'PAID',
+    registrationStatus: 'CONFIRMED',
+    paidAt: bundle.payment?.paidAt || bundle.order.updatedAt,
+    events: (bundle.events || []).map((e) => ({
+      eventId: e.eventId,
+      eventName: e.eventName,
+      passCode: e.passCode,
+      eventPrice: Number(e.eventPrice || 0),
+    })),
+  };
+}
+
+async function sendRegistrationConfirmationEmail(receipt) {
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  const fromEmail = String(process.env.CONFIRMATION_FROM_EMAIL || '').trim();
+  if (!apiKey || !fromEmail || !receipt?.email) return false;
+
+  try {
+    const eventLines = receipt.events
+      .map((e) => `- ${e.eventName} (${e.passCode}): INR ${e.eventPrice}`)
+      .join('\n');
+    await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [receipt.email],
+        subject: `SARVAM 2027 Confirmed Passes — ${receipt.registrationId}`,
+        text:
+          `Hi ${receipt.participantName},\n\n` +
+          `Your registration (${receipt.registrationId}) for SARVAM 2027 at EASA College of Engineering and Technology is CONFIRMED.\n` +
+          `Amount Paid: INR ${receipt.totalAmount} (Cashfree Order: ${receipt.cashfreeOrderId}, Ref: ${receipt.cashfreePaymentId})\n\n` +
+          `Selected Events & Check-in Pass Codes:\n${eventLines}\n\nSee you at SARVAM 2027!`,
+      }),
+    });
+    return true;
+  } catch (err) {
+    console.warn('[mail-notify-warn]', err?.message || err);
+    return false;
+  }
+}
+
+async function reconcileOrderWithCashfree(orderId, webhookPayload = null) {
   const eventsMap = await getLiveEventsMap();
-  const registrationSchema = buildRegistrationSchema(eventsMap);
-  const parsed = registrationSchema.safeParse(req.body);
+  const bundle = await getOrderBundleByOrderId(orderId);
+  if (!bundle) {
+    return { found: false };
+  }
+
+  if (
+    bundle.order.paymentStatus === 'PAID' &&
+    bundle.order.registrationStatus === 'CONFIRMED' &&
+    bundle.passes.length > 0
+  ) {
+    return {
+      found: true,
+      verified: true,
+      paymentStatus: 'PAID',
+      registrationStatus: 'CONFIRMED',
+      order: bundle.order,
+      payment: bundle.payment,
+      events: bundle.events,
+      passes: bundle.passes.map((p) =>
+        buildPassResponseFromRecord(p, eventsMap, bundle.order.totalAmount)
+      ),
+      receipt: buildVerifiedReceiptData(bundle),
+    };
+  }
+
+  const cfOrder = await fetchCashfreeOrder(orderId);
+  const cfPayments = await fetchCashfreeOrderPayments(orderId);
+
+  const expectedAmount = Number(Number(bundle.payment.amount).toFixed(2));
+  const cfAmount = Number(Number(cfOrder.order_amount || 0).toFixed(2));
+  const cfCurrency = String(cfOrder.order_currency || '').toUpperCase();
+
+  if (
+    String(cfOrder.order_id) !== orderId ||
+    cfCurrency !== 'INR' ||
+    Math.abs(cfAmount - expectedAmount) > 0.01
+  ) {
+    await updatePendingOrderCashfreeSession({
+      cashfreeOrderId: orderId,
+      paymentStatus: 'FAILED',
+      paymentMessage: 'Gateway order amount or currency mismatch detected.',
+    });
+    return {
+      found: true,
+      verified: false,
+      paymentStatus: 'FAILED',
+      registrationStatus: 'FAILED',
+      message: 'Payment amount or currency verification mismatch.',
+      order: bundle.order,
+      payment: bundle.payment,
+      events: bundle.events,
+    };
+  }
+
+  const paidAttempt = cfPayments.find(
+    (attempt) =>
+      String(attempt.payment_status || '').toUpperCase() === 'SUCCESS' &&
+      String(attempt.payment_currency || 'INR').toUpperCase() === 'INR' &&
+      Math.abs(Number(attempt.payment_amount || cfAmount) - expectedAmount) <= 0.01
+  );
+
+  if (String(cfOrder.order_status || '').toUpperCase() === 'PAID' && paidAttempt) {
+    const finalized = await finalizeVerifiedOrderPayment({
+      cashfreeOrderId: orderId,
+      cashfreePaymentId: String(paidAttempt.cf_payment_id || ''),
+      paymentMethod: summarizeCashfreePaymentMethod(paidAttempt),
+      bankReference: paidAttempt.bank_reference ? String(paidAttempt.bank_reference) : null,
+      paymentMessage: paidAttempt.payment_message || 'Payment verified with Cashfree.',
+      webhookPayload,
+      paidAt: paidAttempt.payment_time || new Date().toISOString(),
+      eventsMap,
+    });
+
+    const receipt = buildVerifiedReceiptData(finalized);
+    if (!finalized.alreadyConfirmed && receipt) {
+      sendRegistrationConfirmationEmail(receipt);
+    }
+
+    return {
+      found: true,
+      verified: true,
+      paymentStatus: 'PAID',
+      registrationStatus: 'CONFIRMED',
+      order: finalized.order,
+      payment: finalized.payment,
+      events: finalized.events,
+      passes: finalized.passes.map((p) =>
+        buildPassResponseFromRecord(p, eventsMap, finalized.order.totalAmount)
+      ),
+      receipt,
+    };
+  }
+
+  const sortedAttempts = [...cfPayments].sort(
+    (a, b) => new Date(b.payment_time || 0).getTime() - new Date(a.payment_time || 0).getTime()
+  );
+  const latestAttempt = sortedAttempts[0];
+  const cfOrderStatus = String(cfOrder.order_status || '').toUpperCase();
+  const attemptStatus = String(latestAttempt?.payment_status || '').toUpperCase();
+
+  let mappedStatus = 'PENDING';
+  let mappedRegStatus = 'PENDING';
+  let statusMessage = 'Payment is currently awaiting confirmation from Cashfree.';
+
+  if (cfOrderStatus === 'EXPIRED' || cfOrderStatus === 'TERMINATED') {
+    mappedStatus = 'EXPIRED';
+    mappedRegStatus = 'CANCELLED';
+    statusMessage = 'Payment session expired before completion. Please retry to start a new order.';
+  } else if (attemptStatus === 'USER_DROPPED' || attemptStatus === 'CANCELLED') {
+    mappedStatus = 'CANCELLED';
+    mappedRegStatus = 'CANCELLED';
+    statusMessage = 'Checkout was cancelled before completion. Your selected events are saved to retry.';
+  } else if (attemptStatus === 'FAILED') {
+    mappedStatus = 'FAILED';
+    mappedRegStatus = 'FAILED';
+    statusMessage =
+      latestAttempt?.payment_message || 'Payment attempt failed. Please retry with another method.';
+  }
+
+  if (mappedStatus !== 'PENDING') {
+    await updatePendingOrderCashfreeSession({
+      cashfreeOrderId: orderId,
+      paymentStatus: mappedStatus,
+      paymentMessage: statusMessage,
+    });
+  }
+
+  return {
+    found: true,
+    verified: false,
+    paymentStatus: mappedStatus,
+    registrationStatus: mappedRegStatus,
+    message: statusMessage,
+    order: { ...bundle.order, paymentStatus: mappedStatus, registrationStatus: mappedRegStatus },
+    payment: { ...bundle.payment, paymentStatus: mappedStatus, paymentMessage: statusMessage },
+    events: bundle.events,
+  };
+}
+
+app.get('/api/payments/config', (_req, res) => {
+  const cfg = getCashfreeConfig();
+  res.json({
+    ok: true,
+    configured: cfg.configured,
+    mode: cfg.mode,
+    env: cfg.env,
+    currency: 'INR',
+  });
+});
+
+app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
+  const eventsMap = await getLiveEventsMap();
+  const orderSchema = buildCheckoutOrderSchema(eventsMap);
+  const parsed = orderSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
       ok: false,
@@ -339,125 +727,172 @@ app.post('/api/registrations', writeLimiter, async (req, res) => {
   }
 
   const input = parsed.data;
-  const requestedEntries =
-    Array.isArray(input.events) && input.events.length > 0
-      ? input.events
-      : [
-          {
-            eventId: input.eventId,
-            teamName: input.teamName,
-            teamMembers: input.teamMembers,
-          },
-        ];
-
-  const createdAt = new Date().toISOString();
-  const bundleCode = requestedEntries.length > 1 ? generatePassCode('BDL27') : null;
-  const resolvedEvents = requestedEntries.map((entry) => ({
+  const resolvedEvents = input.events.map((entry) => ({
     entry,
     event: eventsMap.get(entry.eventId),
   }));
 
-  const anyPaidRequired = resolvedEvents.some(
-    ({ event }) => event.paymentRequired && Number(event.feeAmount) > 0
+  // Capacity check on every selected event using live DB slot counts
+  for (const { event } of resolvedEvents) {
+    if (Number(event.slotsRemaining) <= 0) {
+      return res.status(409).json({
+        ok: false,
+        code: 'EVENT_FULL',
+        eventId: event.id,
+        message: `${event.title} has reached its maximum registration capacity.`,
+      });
+    }
+  }
+
+  // Independent server-side INR sum calculation (never trust frontend amounts!)
+  const totalAmount = Number(
+    resolvedEvents.reduce((sum, { event }) => sum + Number(event.feeAmount || 0), 0).toFixed(2)
   );
-  // Single one-time pass fee across all selected events
-  const oneTimeFeeAmount = Math.max(
-    0,
-    ...resolvedEvents.map(({ event }) => Number(event.feeAmount || 0))
-  );
-  const feeLabel =
-    oneTimeFeeAmount > 0
-      ? `₹${oneTimeFeeAmount}${resolvedEvents.length > 1 ? ' (One-Time All-Events Pass)' : ''}`
-      : resolvedEvents.find(({ event }) => event.feeDisplay && event.feeDisplay !== 'To Be Announced')
-          ?.event.feeDisplay || 'To Be Announced';
-
-  const hasPaidRef = Boolean(input.paymentReference && input.paymentReference.length >= 6);
-  const basePaymentStatus = anyPaidRequired
-    ? 'Verification Pending'
-    : hasPaidRef && ['UPI', 'Card', 'NetBanking'].includes(input.paymentMethod)
-    ? 'Pre-Payment Logged (Verification Pending)'
-    : 'Pay at Desk / Fee TBA (Confirmed Slot)';
-
-  const resolvedPaymentMethod = anyPaidRequired
-    ? input.paymentMethod
-    : input.paymentMethod === 'Not Required'
-    ? 'Desk Verification'
-    : input.paymentMethod;
-  const resolvedPaymentReference = hasPaidRef ? input.paymentReference : null;
-
-  const recordsToInsert = [];
-  const passResponses = [];
-
-  resolvedEvents.forEach(({ entry, event }, idx) => {
-    const registrationCode = generatePassCode('SRV27');
-    const teamMembersClean = event.isTeam
-      ? (entry.teamMembers || []).filter((m) => m.name.length >= 2)
-      : [];
-    const passFeeAmount = idx === 0 ? oneTimeFeeAmount : 0;
-    const passPaymentStatus =
-      idx === 0 || resolvedEvents.length === 1
-        ? basePaymentStatus
-        : `${basePaymentStatus} · Covered under One-Time Pass`;
-
-    recordsToInsert.push({
-      registrationCode,
-      studentName: input.studentName,
-      collegeName: input.collegeName,
-      department: input.department,
-      yearOfStudy: input.yearOfStudy,
-      email: input.email,
-      mobile: input.mobile,
-      eventId: event.id,
-      eventTitle: event.title,
-      teamName: event.isTeam ? entry.teamName : null,
-      teamMembers: teamMembersClean,
-      paymentStatus: passPaymentStatus,
-      paymentMethod: resolvedPaymentMethod,
-      paymentReference: resolvedPaymentReference,
-      feeAmount: passFeeAmount,
-      createdAt,
-      bundleCode,
+  if (!(totalAmount > 0)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_AMOUNT',
+      message: 'Select at least one paid event to proceed with checkout.',
     });
+  }
 
-    passResponses.push({
-      registrationCode,
-      bundleCode,
-      studentName: input.studentName,
-      collegeName: input.collegeName,
-      department: input.department,
-      yearOfStudy: input.yearOfStudy,
-      email: input.email,
-      mobile: input.mobile,
-      eventId: event.id,
-      eventTitle: event.title,
-      category: event.category,
-      accent: event.accent,
-      participationType: event.participationType,
-      teamName: event.isTeam ? entry.teamName : null,
-      teamMembers: teamMembersClean,
-      teamCount: event.isTeam ? 1 + teamMembersClean.length : 1,
-      paymentStatus: passPaymentStatus,
-      paymentMethod: resolvedPaymentMethod,
-      paymentReference: resolvedPaymentReference,
-      feeAmount: oneTimeFeeAmount,
-      feeDisplay: feeLabel,
-      venue: event.venue,
-      scheduleDay: event.scheduleDay,
-      timeSlot: event.timeSlot,
-      createdAt,
-    });
-  });
+  const cleanIdempotencyKey =
+    input.idempotencyKey ||
+    crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          e: input.email.trim().toLowerCase(),
+          m: input.mobile.replace(/\D/g, '').slice(-10),
+          ids: resolvedEvents.map(({ event }) => event.id).sort(),
+          amt: totalAmount,
+          bucket: Math.floor(Date.now() / (5 * 60 * 1000)),
+        })
+      )
+      .digest('hex');
 
   try {
-    await createRegistrationRecords(recordsToInsert);
+    // Reuse active pending order on duplicate click / retry within 12 minutes
+    const existingPending = await findActivePendingOrderByIdempotencyKey(cleanIdempotencyKey);
+    if (existingPending && Number(existingPending.order.totalAmount) === totalAmount) {
+      const cfg = getCashfreeConfig();
+      return res.status(200).json({
+        ok: true,
+        reused: true,
+        orderId: existingPending.payment.cashfreeOrderId,
+        registrationId: existingPending.order.registrationId,
+        paymentSessionId: existingPending.payment.paymentSessionId,
+        amount: existingPending.order.totalAmount,
+        currency: 'INR',
+        mode: cfg.mode,
+      });
+    }
 
+    const registrationId = generatePassCode('SARVAM27-REG');
+    const uniqueSuffix = crypto.randomBytes(6).toString('hex').toUpperCase();
+    const cashfreeOrderId = `SARVAM27-ORDER-${uniqueSuffix}`;
+
+    const orderEvents = resolvedEvents.map(({ entry, event }) => {
+      const teamMembersClean = event.isTeam
+        ? (entry.teamMembers || []).filter((m) => m.name.length >= 2)
+        : [];
+      return {
+        passCode: generatePassCode('SRV27'),
+        eventId: event.id,
+        eventName: event.title,
+        eventPrice: Number(event.feeAmount),
+        teamDetails: {
+          teamName: event.isTeam ? entry.teamName || '' : '',
+          teamMembers: teamMembersClean,
+        },
+      };
+    });
+
+    await createPendingOrderBundle({
+      order: {
+        registrationId,
+        participantName: input.studentName,
+        email: input.email,
+        phone: input.mobile,
+        college: input.collegeName,
+        department: input.department,
+        yearOfStudy: input.yearOfStudy,
+        totalAmount,
+        idempotencyKey: cleanIdempotencyKey,
+      },
+      events: orderEvents,
+      payment: {
+        cashfreeOrderId,
+        amount: totalAmount,
+      },
+    });
+
+    const frontendUrl = String(
+      process.env.FRONTEND_URL || req.headers.origin || resolvePublicBaseUrl(req)
+    ).replace(/\/+$/, '');
+    const backendUrl = String(process.env.BACKEND_URL || resolvePublicBaseUrl(req)).replace(
+      /\/+$/,
+      ''
+    );
+
+    const customerDigits = input.mobile.replace(/\D/g, '').slice(-10);
+    const expiryIso = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+
+    let cfResp;
+    try {
+      cfResp = await createCashfreeOrder({
+        orderId: cashfreeOrderId,
+        orderAmount: totalAmount,
+        orderCurrency: 'INR',
+        customerDetails: {
+          customerId: `CUST_${crypto
+            .createHash('sha1')
+            .update(`${input.email}:${customerDigits}`)
+            .digest('hex')
+            .slice(0, 16)
+            .toUpperCase()}`,
+          customerName: input.studentName,
+          customerEmail: input.email,
+          customerPhone: customerDigits,
+        },
+        returnUrl: `${frontendUrl}/registration?order_id={order_id}`,
+        notifyUrl: `${backendUrl}/api/payments/webhook`,
+        orderNote: `SARVAM 2027 (${orderEvents.length} event${
+          orderEvents.length > 1 ? 's' : ''
+        }) · ${registrationId}`,
+        orderExpiryTime: expiryIso,
+        orderTags: {
+          registration_id: registrationId,
+          events_count: String(orderEvents.length),
+        },
+      });
+    } catch (cfErr) {
+      await updatePendingOrderCashfreeSession({
+        cashfreeOrderId,
+        paymentStatus: 'FAILED',
+        paymentMessage: cfErr.message || 'Cashfree order creation rejected.',
+      });
+      throw cfErr;
+    }
+
+    await updatePendingOrderCashfreeSession({
+      cashfreeOrderId,
+      cfOrderId: cfResp.cf_order_id ? String(cfResp.cf_order_id) : null,
+      paymentSessionId: cfResp.payment_session_id,
+      paymentStatus: 'PENDING',
+    });
+
+    const cfg = getCashfreeConfig();
     return res.status(201).json({
       ok: true,
-      bundleCode,
-      totalFeeAmount: oneTimeFeeAmount,
-      feeDisplay: feeLabel,
-      registration: passResponses[0],
-      registrations: passResponses,
+      reused: false,
+      orderId: cashfreeOrderId,
+      registrationId,
+      paymentSessionId: cfResp.payment_session_id,
+      amount: totalAmount,
+      currency: 'INR',
+      mode: cfg.mode,
+      expiresAt: cfResp.order_expiry_time || expiryIso,
     });
   } catch (err) {
     if (
@@ -478,14 +913,253 @@ app.post('/api/registrations', writeLimiter, async (req, res) => {
         message: err.message,
       });
     }
-
-    console.error('[registration-error]', err);
+    if (err.code === 'CASHFREE_NOT_CONFIGURED' || err.code === 'CASHFREE_ORDER_ERROR') {
+      return res.status(err.status || 502).json({
+        ok: false,
+        code: err.code,
+        message: err.message,
+      });
+    }
+    if (isMissingTableError(err)) {
+      return res.status(503).json({
+        ok: false,
+        code: isPermissionDeniedError(err) ? 'DB_PERMISSION_DENIED' : 'DB_SCHEMA_NOT_READY',
+        message: isPermissionDeniedError(err)
+          ? 'Supabase role lacks table permissions (42501). Run the GRANT statements from supabase/schema.sql in Supabase SQL Editor.'
+          : 'Database tables are not created yet. Run supabase/schema.sql in Supabase Dashboard -> SQL Editor.',
+      });
+    }
+    console.error('[payment-create-order-error]', err);
     return res.status(500).json({
       ok: false,
       code: 'INTERNAL_ERROR',
-      message: 'Unable to complete registration right now. Please try again.',
+      message: 'Unable to initialize Cashfree payment order. Please try again.',
     });
   }
+});
+
+app.post('/api/payments/verify', checkLimiter, async (req, res) => {
+  const parsed = verifyOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'Provide a valid Cashfree Order ID.',
+      fieldErrors: formatZodErrors(parsed.error),
+    });
+  }
+
+  try {
+    const result = await reconcileOrderWithCashfree(parsed.data.orderId);
+    if (!result.found) {
+      return res.status(404).json({
+        ok: false,
+        code: 'ORDER_NOT_FOUND',
+        message: 'Payment order not found.',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      verified: result.verified,
+      paymentStatus: result.paymentStatus,
+      registrationStatus: result.registrationStatus,
+      message: result.message || 'Payment verified.',
+      orderId: parsed.data.orderId,
+      registrationId: result.order.registrationId,
+      amount: result.order.totalAmount,
+      currency: 'INR',
+      ...(result.verified
+        ? {
+            passes: result.passes,
+            receipt: result.receipt,
+          }
+        : {}),
+    });
+  } catch (err) {
+    console.error('[payment-verify-error]', err);
+    return res.status(err.status || 502).json({
+      ok: false,
+      code: err.code || 'PAYMENT_VERIFY_FAILED',
+      message: err.message || 'Unable to verify payment status with Cashfree.',
+    });
+  }
+});
+
+app.get('/api/payments/status/:orderId', checkLimiter, async (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const parsed = verifyOrderSchema.safeParse({ orderId });
+  if (!parsed.success) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_ORDER_ID',
+      message: 'Invalid payment order ID format.',
+    });
+  }
+
+  try {
+    const bundle = await getOrderBundleByOrderId(orderId);
+    if (!bundle) {
+      return res.status(404).json({
+        ok: false,
+        code: 'ORDER_NOT_FOUND',
+        message: 'Payment order not found.',
+      });
+    }
+
+    const cfg = getCashfreeConfig();
+    if (bundle.order.paymentStatus === 'PENDING' && cfg.configured) {
+      const reconciled = await reconcileOrderWithCashfree(orderId);
+      return res.json({
+        ok: true,
+        verified: reconciled.verified,
+        orderId,
+        registrationId: reconciled.order.registrationId,
+        paymentStatus: reconciled.paymentStatus,
+        registrationStatus: reconciled.registrationStatus,
+        amount: reconciled.order.totalAmount,
+        currency: 'INR',
+        message: reconciled.message || '',
+        ...(reconciled.verified
+          ? {
+              passes: reconciled.passes,
+              receipt: reconciled.receipt,
+            }
+          : {}),
+      });
+    }
+
+    const eventsMap = await getLiveEventsMap();
+    const isPaid =
+      bundle.order.paymentStatus === 'PAID' && bundle.order.registrationStatus === 'CONFIRMED';
+
+    return res.json({
+      ok: true,
+      verified: isPaid,
+      orderId,
+      registrationId: bundle.order.registrationId,
+      paymentStatus: bundle.order.paymentStatus,
+      registrationStatus: bundle.order.registrationStatus,
+      amount: bundle.order.totalAmount,
+      currency: 'INR',
+      message: bundle.payment?.paymentMessage || '',
+      ...(isPaid
+        ? {
+            passes: bundle.passes.map((p) =>
+              buildPassResponseFromRecord(p, eventsMap, bundle.order.totalAmount)
+            ),
+            receipt: buildVerifiedReceiptData(bundle),
+          }
+        : {}),
+    });
+  } catch (err) {
+    console.error('[payment-status-error]', err);
+    return res.status(500).json({
+      ok: false,
+      code: 'PAYMENT_STATUS_ERROR',
+      message: 'Unable to retrieve payment status right now.',
+    });
+  }
+});
+
+app.post('/api/payments/webhook', async (req, res) => {
+  const timestamp = req.headers['x-webhook-timestamp'];
+  const signature = req.headers['x-webhook-signature'];
+  const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+
+  const sigCheck = verifyCashfreeWebhookSignature({
+    rawBody,
+    timestamp,
+    signature,
+  });
+
+  if (!sigCheck.valid) {
+    await recordSecurityEvent({
+      eventType: 'WEBHOOK_SIGNATURE_INVALID',
+      severity: 'high',
+      ipAddress: req.clientIp || 'unknown',
+      method: req.method,
+      path: req.path,
+      detail: `Rejected Cashfree webhook (${sigCheck.reason})`,
+      userAgent: req.headers['user-agent'] || '',
+    });
+    return res.status(401).json({
+      ok: false,
+      code: 'INVALID_WEBHOOK_SIGNATURE',
+      message: 'Invalid Cashfree webhook signature.',
+    });
+  }
+
+  try {
+    const payload = req.body || {};
+    const orderId = String(payload?.data?.order?.order_id || '').trim();
+    if (!orderId) {
+      return res.status(200).json({ ok: true, received: true, ignored: true });
+    }
+
+    const bundle = await getOrderBundleByOrderId(orderId);
+    if (!bundle) {
+      return res.status(200).json({ ok: true, received: true, unknownOrder: true });
+    }
+
+    const eventType = String(payload.type || '').toUpperCase();
+    const webhookPayment = payload?.data?.payment || {};
+    const webhookOrder = payload?.data?.order || {};
+
+    if (
+      eventType === 'PAYMENT_SUCCESS_WEBHOOK' &&
+      String(webhookPayment.payment_status || '').toUpperCase() === 'SUCCESS'
+    ) {
+      const expectedAmt = Number(Number(bundle.payment.amount).toFixed(2));
+      const paidAmt = Number(Number(webhookOrder.order_amount || webhookPayment.payment_amount || 0).toFixed(2));
+      const curr = String(webhookOrder.order_currency || webhookPayment.payment_currency || 'INR').toUpperCase();
+
+      if (curr === 'INR' && Math.abs(paidAmt - expectedAmt) <= 0.01) {
+        const eventsMap = await getLiveEventsMap();
+        const finalized = await finalizeVerifiedOrderPayment({
+          cashfreeOrderId: orderId,
+          cashfreePaymentId: String(webhookPayment.cf_payment_id || ''),
+          paymentMethod: summarizeCashfreePaymentMethod(webhookPayment),
+          bankReference: webhookPayment.bank_reference ? String(webhookPayment.bank_reference) : null,
+          paymentMessage: webhookPayment.payment_message || 'Verified via Cashfree webhook.',
+          webhookPayload: payload,
+          paidAt: webhookPayment.payment_time || payload.event_time || new Date().toISOString(),
+          eventsMap,
+        });
+        const receipt = buildVerifiedReceiptData(finalized);
+        if (!finalized.alreadyConfirmed && receipt) {
+          sendRegistrationConfirmationEmail(receipt);
+        }
+      }
+    } else if (eventType === 'PAYMENT_FAILED_WEBHOOK' || eventType === 'PAYMENT_USER_DROPPED_WEBHOOK') {
+      if (bundle.order.paymentStatus !== 'PAID') {
+        const nextStatus =
+          eventType === 'PAYMENT_USER_DROPPED_WEBHOOK' ? 'CANCELLED' : 'FAILED';
+        await updatePendingOrderCashfreeSession({
+          cashfreeOrderId: orderId,
+          paymentStatus: nextStatus,
+          paymentMessage:
+            webhookPayment.payment_message ||
+            (nextStatus === 'CANCELLED' ? 'Checkout cancelled by user.' : 'Payment failed.'),
+        });
+      }
+    }
+
+    return res.status(200).json({ ok: true, received: true });
+  } catch (err) {
+    console.error('[cashfree-webhook-error]', err);
+    return res.status(500).json({ ok: false, message: 'Webhook processing error.' });
+  }
+});
+
+// Direct unverified pass confirmation is disabled; participants must complete Cashfree Checkout.
+app.post('/api/registrations', writeLimiter, (_req, res) => {
+  return res.status(402).json({
+    ok: false,
+    code: 'PAYMENT_REQUIRED',
+    message:
+      'Direct registration without Cashfree payment verification is disabled. Initiate checkout via /api/payments/create-order.',
+  });
 });
 
 app.post('/api/inquiries', writeLimiter, async (req, res) => {
@@ -591,16 +1265,30 @@ app.post('/api/admin/logout', (_req, res) => {
 });
 
 app.get('/api/admin/me', async (req, res) => {
-  const user = await getOptionalAdmin(req);
-  if (!user) {
-    return res.json({ ok: true, authenticated: false, user: null });
+  const auth = await resolveRequestAuth(req);
+  if (!auth.authenticated) {
+    return res.json({ ok: true, authenticated: false, authorized: false, user: null });
   }
   const cookies = parseCookies(req.headers.cookie);
-  const csrfToken = cookies[CSRF_COOKIE_NAME] || setCsrfCookie(res, req);
-  return res.json({ ok: true, authenticated: true, user, csrfToken });
+  const csrfToken = auth.authorized ? cookies[CSRF_COOKIE_NAME] || setCsrfCookie(res, req) : undefined;
+  return res.json({
+    ok: true,
+    authenticated: true,
+    authorized: auth.authorized,
+    authProvider: auth.authProvider,
+    user: auth.user,
+    ...(csrfToken ? { csrfToken } : {}),
+  });
 });
 
 app.post('/api/admin/change-password', requireAdmin, requireAdminCsrf, async (req, res) => {
+  if (req.authProvider === 'supabase') {
+    return res.status(400).json({
+      ok: false,
+      code: 'USE_SUPABASE_PASSWORD_UPDATE',
+      message: 'Supabase Auth passwords are updated directly through Supabase Auth.',
+    });
+  }
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -647,6 +1335,40 @@ app.get('/api/admin/registrations', requireAdmin, async (req, res) => {
   const q = String(req.query.q || '').trim();
   const registrations = await listRegistrations({ eventId, q });
   res.json({ ok: true, registrations });
+});
+
+app.get('/api/admin/payments', requireAdmin, async (req, res) => {
+  const paymentStatus = String(req.query.paymentStatus || 'ALL').trim().toUpperCase();
+  const eventId = String(req.query.eventId || 'all').trim();
+  const q = String(req.query.q || '').trim();
+  const overview = await listAdminPaymentsOverview({ paymentStatus, eventId, q });
+  res.json({ ok: true, ...overview });
+});
+
+app.post('/api/admin/payments/:orderId/sync', requireAdmin, requireAdminCsrf, async (req, res) => {
+  const orderId = String(req.params.orderId || '').trim();
+  const parsed = verifyOrderSchema.safeParse({ orderId });
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, message: 'Invalid Cashfree Order ID.' });
+  }
+  try {
+    const result = await reconcileOrderWithCashfree(orderId);
+    if (!result.found) {
+      return res.status(404).json({ ok: false, message: 'Order not found.' });
+    }
+    return res.json({
+      ok: true,
+      verified: result.verified,
+      paymentStatus: result.paymentStatus,
+      registrationStatus: result.registrationStatus,
+      message: result.message || `Order ${orderId} synced (${result.paymentStatus}).`,
+    });
+  } catch (err) {
+    return res.status(err.status || 502).json({
+      ok: false,
+      message: err.message || 'Unable to sync status from Cashfree.',
+    });
+  }
 });
 
 app.delete('/api/admin/registrations/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
@@ -745,6 +1467,23 @@ app.post('/api/admin/security/unblock', requireAdmin, requireAdminCsrf, async (r
 });
 
 app.post('/api/admin/security/revoke-sessions', requireAdmin, requireAdminCsrf, async (req, res) => {
+  if (req.authProvider === 'supabase') {
+    await revokeSupabaseOtherSessions(req.supabaseAccessToken);
+    await recordSecurityEvent({
+      eventType: 'SESSIONS_REVOKED',
+      severity: 'medium',
+      ipAddress: req.clientIp,
+      method: req.method,
+      path: req.path,
+      detail: `Supabase organizer "${req.adminUser.email || req.adminUser.username}" revoked all other sessions`,
+      userAgent: req.headers['user-agent'] || '',
+    });
+    return res.json({
+      ok: true,
+      message: 'All other Supabase organizer sessions have been revoked.',
+    });
+  }
+
   const updatedUser = await revokeAdminSessions(req.adminUser.username);
   const nextToken = createSessionToken(updatedUser);
   const csrfToken = setSessionCookie(res, req, nextToken);
@@ -812,8 +1551,11 @@ app.post('/api/admin/events', requireAdmin, requireAdminCsrf, async (req, res) =
 
   const nextEvents = [...events, newEvent];
   await setStoredContent('events', nextEvents);
+  await syncEventsCatalogToDb(nextEvents);
+  const liveList = await listPublicEventsWithAvailability(nextEvents);
+  const enrichedNew = liveList.find((e) => e.id === newEvent.id) || newEvent;
 
-  return res.status(201).json({ ok: true, event: newEvent, events: nextEvents });
+  return res.status(201).json({ ok: true, event: enrichedNew, events: liveList });
 });
 
 app.put('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
@@ -845,8 +1587,11 @@ app.put('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, res
   const nextEvents = [...events];
   nextEvents[idx] = updatedEvent;
   await setStoredContent('events', nextEvents);
+  await syncEventsCatalogToDb(nextEvents);
+  const liveList = await listPublicEventsWithAvailability(nextEvents);
+  const enrichedUpdated = liveList.find((e) => e.id === updatedEvent.id) || updatedEvent;
 
-  return res.json({ ok: true, event: updatedEvent, events: nextEvents });
+  return res.json({ ok: true, event: enrichedUpdated, events: liveList });
 });
 
 app.delete('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, res) => {
@@ -864,7 +1609,8 @@ app.delete('/api/admin/events/:id', requireAdmin, requireAdminCsrf, async (req, 
   }
 
   await setStoredContent('events', nextEvents);
-  return res.json({ ok: true, events: nextEvents });
+  await syncEventsCatalogToDb(nextEvents);
+  return res.json({ ok: true, events: await listPublicEventsWithAvailability(nextEvents) });
 });
 
 app.put('/api/admin/schedule', requireAdmin, requireAdminCsrf, async (req, res) => {
@@ -981,6 +1727,15 @@ app.use((err, _req, res, _next) => {
       ok: false,
       code: 'PAYLOAD_TOO_LARGE',
       message: 'Request payload exceeds maximum 64 KB limit.',
+    });
+  }
+  if (isMissingTableError(err)) {
+    return res.status(503).json({
+      ok: false,
+      code: isPermissionDeniedError(err) ? 'DB_PERMISSION_DENIED' : 'DB_SCHEMA_NOT_READY',
+      message: isPermissionDeniedError(err)
+        ? 'Supabase role lacks table permissions (42501). Run the GRANT statements from supabase/schema.sql in Supabase SQL Editor.'
+        : 'Database tables are not created yet. Run supabase/schema.sql in Supabase Dashboard -> SQL Editor.',
     });
   }
   console.error('[unhandled-error]', err);
