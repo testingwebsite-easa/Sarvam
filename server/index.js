@@ -12,11 +12,13 @@ import {
   checkDatabaseReady,
   checkDuplicateRegistration,
   checkLoginLockout,
+  claimOrderRetryAttempt,
   clearLoginFailures,
   createInquiryRecord,
   createPendingOrderBundle,
   deleteRegistrationById,
-  findActivePendingOrderByIdempotencyKey,
+  ensureOrderBundleChildren,
+  findOrderBundleByIdempotencyKey,
   finalizeVerifiedOrderPayment,
   getDbInfo,
   getOrderBundleByOrderId,
@@ -28,11 +30,14 @@ import {
   isDatabaseConnectionError,
   isMissingTableError,
   isPermissionDeniedError,
+  isUniqueConstraintError,
   listAdminPaymentsOverview,
   listInquiries,
   listPublicEventsWithAvailability,
   listRegistrations,
   markRegistrationCheckedIn,
+  normalizeEmail,
+  normalizeMobile,
   recordLoginFailure,
   recordSecurityEvent,
   revokeAdminSessions,
@@ -580,6 +585,7 @@ async function reconcileOrderWithCashfree(orderId, webhookPayload = null) {
   if (
     bundle.order.paymentStatus === 'PAID' &&
     bundle.order.registrationStatus === 'CONFIRMED' &&
+    bundle.payment?.paymentStatus === 'PAID' &&
     bundle.passes.length > 0
   ) {
     return {
@@ -722,6 +728,565 @@ app.get('/api/payments/config', (_req, res) => {
   });
 });
 
+function generateCashfreeOrderId() {
+  const uniqueSuffix = crypto.randomBytes(6).toString('hex').toUpperCase();
+  return `SARVAM27-ORDER-${uniqueSuffix}`;
+}
+
+function assertExistingOrderMatchesRequest(existingBundle, input, resolvedEvents, totalAmount) {
+  const sameEmail =
+    normalizeEmail(existingBundle.order.email) === normalizeEmail(input.email);
+  const samePhone =
+    normalizeMobile(existingBundle.order.phone) === normalizeMobile(input.mobile);
+  const sameAmount =
+    Math.abs(Number(existingBundle.order.totalAmount) - Number(totalAmount)) <= 0.01;
+
+  let sameEvents = true;
+  if (Array.isArray(existingBundle.events) && existingBundle.events.length > 0) {
+    const existingIds = existingBundle.events.map((e) => String(e.eventId)).sort();
+    const requestedIds = resolvedEvents.map(({ event }) => String(event.id)).sort();
+    sameEvents =
+      existingIds.length === requestedIds.length &&
+      existingIds.every((id, idx) => id === requestedIds[idx]);
+  }
+
+  if (!sameEmail || !samePhone || !sameAmount || !sameEvents) {
+    const err = new Error(
+      'This payment request key belongs to a different participant, event selection, or total amount. Please refresh and start a new payment.'
+    );
+    err.code = 'IDEMPOTENCY_CONFLICT';
+    err.status = 409;
+    throw err;
+  }
+}
+
+function ensureSelectedEventsAvailable(resolvedEvents) {
+  for (const { event } of resolvedEvents) {
+    if (Number(event.slotsRemaining) <= 0) {
+      const err = new Error(`${event.title} has reached its maximum registration capacity.`);
+      err.code = 'EVENT_FULL';
+      err.status = 409;
+      err.eventId = event.id;
+      throw err;
+    }
+  }
+}
+
+async function waitForConcurrentOrderReady(idempotencyKey) {
+  const delays = [150, 250, 350, 500, 750, 1000];
+  let latest = await findOrderBundleByIdempotencyKey(idempotencyKey);
+  for (const delayMs of delays) {
+    if (
+      latest &&
+      (latest.order.paymentStatus !== 'PENDING' ||
+        (latest.events.length > 0 && latest.payment?.paymentSessionId))
+    ) {
+      return latest;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    latest = await findOrderBundleByIdempotencyKey(idempotencyKey);
+  }
+  return latest;
+}
+
+async function createCashfreeSessionForOrder({
+  cashfreeOrderId,
+  registrationId,
+  input,
+  orderEvents,
+  totalAmount,
+  req,
+}) {
+  const frontendUrl = resolveCheckoutFrontendUrl(req);
+  const backendUrl = resolveCheckoutBackendUrl(req);
+  const customerDigits = input.mobile.replace(/\D/g, '').slice(-10);
+  const expiryIso = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+
+  let cfResp;
+  try {
+    cfResp = await createCashfreeOrder({
+      orderId: cashfreeOrderId,
+      orderAmount: totalAmount,
+      orderCurrency: 'INR',
+      customerDetails: {
+        customerId: `CUST_${crypto
+          .createHash('sha1')
+          .update(`${input.email}:${customerDigits}`)
+          .digest('hex')
+          .slice(0, 16)
+          .toUpperCase()}`,
+        customerName: input.studentName,
+        customerEmail: input.email,
+        customerPhone: customerDigits,
+      },
+      returnUrl: `${frontendUrl}/registration?order_id={order_id}`,
+      notifyUrl: `${backendUrl}/api/payments/webhook`,
+      orderNote: `SARVAM 2027 (${orderEvents.length} event${
+        orderEvents.length > 1 ? 's' : ''
+      }) · ${registrationId}`,
+      orderExpiryTime: expiryIso,
+      orderTags: {
+        registration_id: registrationId,
+        events_count: String(orderEvents.length),
+      },
+    });
+  } catch (cfErr) {
+    await updatePendingOrderCashfreeSession({
+      cashfreeOrderId,
+      paymentStatus: 'FAILED',
+      paymentMessage: cfErr.message || 'Cashfree order creation rejected.',
+    });
+    throw cfErr;
+  }
+
+  await updatePendingOrderCashfreeSession({
+    cashfreeOrderId,
+    cfOrderId: cfResp.cf_order_id ? String(cfResp.cf_order_id) : null,
+    paymentSessionId: cfResp.payment_session_id,
+    paymentStatus: 'PENDING',
+  });
+
+  return {
+    paymentSessionId: cfResp.payment_session_id,
+    expiresAt: cfResp.order_expiry_time || expiryIso,
+  };
+}
+
+function buildAlreadyPaidOrderResponse(bundle, eventsMap, mode) {
+  return {
+    ok: true,
+    reused: true,
+    alreadyPaid: true,
+    verified: true,
+    paymentStatus: 'PAID',
+    registrationStatus: 'CONFIRMED',
+    orderId: bundle.payment?.cashfreeOrderId || '',
+    registrationId: bundle.order.registrationId,
+    amount: bundle.order.totalAmount,
+    currency: 'INR',
+    mode,
+    message: 'Payment for this registration has already been completed and verified.',
+    passes: (bundle.passes || []).map((p) =>
+      buildPassResponseFromRecord(p, eventsMap, bundle.order.totalAmount)
+    ),
+    receipt: buildVerifiedReceiptData(bundle),
+  };
+}
+
+async function resolveExistingOrderSession(
+  initialBundle,
+  { input, resolvedEvents, orderEvents, totalAmount, cleanIdempotencyKey, req, eventsMap },
+  depth = 0
+) {
+  const cfg = getCashfreeConfig();
+  let bundle = initialBundle;
+  assertExistingOrderMatchesRequest(bundle, input, resolvedEvents, totalAmount);
+
+  // 1. Never create another payment for an already paid/confirmed registration
+  if (
+    bundle.order.paymentStatus === 'PAID' ||
+    bundle.order.registrationStatus === 'CONFIRMED'
+  ) {
+    if (
+      (!bundle.passes || bundle.passes.length === 0) &&
+      bundle.payment?.cashfreeOrderId &&
+      cfg.configured
+    ) {
+      const reconciled = await reconcileOrderWithCashfree(bundle.payment.cashfreeOrderId);
+      if (reconciled.verified) {
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            reused: true,
+            alreadyPaid: true,
+            verified: true,
+            paymentStatus: 'PAID',
+            registrationStatus: 'CONFIRMED',
+            orderId: bundle.payment.cashfreeOrderId,
+            registrationId: reconciled.order.registrationId,
+            amount: reconciled.order.totalAmount,
+            currency: 'INR',
+            mode: cfg.mode,
+            message: 'Payment for this registration has already been completed and verified.',
+            passes: reconciled.passes,
+            receipt: reconciled.receipt,
+          },
+        };
+      }
+    }
+    return {
+      statusCode: 200,
+      body: buildAlreadyPaidOrderResponse(bundle, eventsMap, cfg.mode),
+    };
+  }
+
+  let verifiedCashfreeOrderId = '';
+
+  // 2. Pending order: recover incomplete rows or verify Cashfree status before reusing/retrying
+  if (bundle.order.paymentStatus === 'PENDING') {
+    if (bundle.events.length === 0 || !bundle.payment) {
+      await ensureOrderBundleChildren({
+        registrationId: bundle.order.registrationId,
+        events: bundle.events.length === 0 ? orderEvents : [],
+        payment: !bundle.payment
+          ? { cashfreeOrderId: generateCashfreeOrderId(), amount: totalAmount }
+          : null,
+      });
+      bundle = await findOrderBundleByIdempotencyKey(cleanIdempotencyKey);
+      assertExistingOrderMatchesRequest(bundle, input, resolvedEvents, totalAmount);
+    }
+
+    const pay = bundle.payment;
+    if (cfg.configured && pay?.cashfreeOrderId) {
+      verifiedCashfreeOrderId = pay.cashfreeOrderId;
+      let cfOrder = null;
+      let cfNotFound = false;
+      try {
+        cfOrder = await fetchCashfreeOrder(pay.cashfreeOrderId);
+      } catch (cfErr) {
+        if (cfErr.status === 404) {
+          cfNotFound = true;
+        } else {
+          throw cfErr;
+        }
+      }
+
+      if (cfOrder) {
+        const cfStatus = String(cfOrder.order_status || '').toUpperCase();
+        if (cfStatus === 'PAID') {
+          const reconciled = await reconcileOrderWithCashfree(pay.cashfreeOrderId);
+          if (reconciled.verified) {
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                reused: true,
+                alreadyPaid: true,
+                verified: true,
+                paymentStatus: 'PAID',
+                registrationStatus: 'CONFIRMED',
+                orderId: pay.cashfreeOrderId,
+                registrationId: reconciled.order.registrationId,
+                amount: reconciled.order.totalAmount,
+                currency: 'INR',
+                mode: cfg.mode,
+                message: 'Payment for this registration has already been completed and verified.',
+                passes: reconciled.passes,
+                receipt: reconciled.receipt,
+              },
+            };
+          }
+        }
+
+        const expiryTimeMs = cfOrder.order_expiry_time
+          ? new Date(cfOrder.order_expiry_time).getTime()
+          : null;
+        const isExpiredOnGateway =
+          cfStatus === 'EXPIRED' ||
+          cfStatus === 'TERMINATED' ||
+          (Number.isFinite(expiryTimeMs) && expiryTimeMs <= Date.now() + 30_000);
+
+        if (isExpiredOnGateway) {
+          await updatePendingOrderCashfreeSession({
+            cashfreeOrderId: pay.cashfreeOrderId,
+            paymentStatus: 'EXPIRED',
+            paymentMessage: 'Previous Cashfree payment session expired.',
+          });
+          bundle = await findOrderBundleByIdempotencyKey(cleanIdempotencyKey);
+        } else if (cfStatus === 'ACTIVE') {
+          const cfPayments = await fetchCashfreeOrderPayments(pay.cashfreeOrderId);
+          const expectedAmt = Number(Number(totalAmount).toFixed(2));
+          const hasSuccessAttempt = cfPayments.some(
+            (attempt) =>
+              String(attempt.payment_status || '').toUpperCase() === 'SUCCESS' &&
+              String(attempt.payment_currency || 'INR').toUpperCase() === 'INR' &&
+              Math.abs(Number(attempt.payment_amount || cfOrder.order_amount || 0) - expectedAmt) <=
+                0.01
+          );
+          if (hasSuccessAttempt) {
+            const reconciled = await reconcileOrderWithCashfree(pay.cashfreeOrderId);
+            if (reconciled.verified) {
+              return {
+                statusCode: 200,
+                body: {
+                  ok: true,
+                  reused: true,
+                  alreadyPaid: true,
+                  verified: true,
+                  paymentStatus: 'PAID',
+                  registrationStatus: 'CONFIRMED',
+                  orderId: pay.cashfreeOrderId,
+                  registrationId: reconciled.order.registrationId,
+                  amount: reconciled.order.totalAmount,
+                  currency: 'INR',
+                  mode: cfg.mode,
+                  message: 'Payment for this registration has already been completed and verified.',
+                  passes: reconciled.passes,
+                  receipt: reconciled.receipt,
+                },
+              };
+            }
+          }
+
+          const sortedAttempts = [...cfPayments].sort(
+            (a, b) => new Date(b.payment_time || 0).getTime() - new Date(a.payment_time || 0).getTime()
+          );
+          const latestAttemptStatus = String(
+            sortedAttempts[0]?.payment_status || ''
+          ).toUpperCase();
+
+          if (
+            latestAttemptStatus === 'FAILED' ||
+            latestAttemptStatus === 'USER_DROPPED' ||
+            latestAttemptStatus === 'CANCELLED'
+          ) {
+            const nextStatus = latestAttemptStatus === 'FAILED' ? 'FAILED' : 'CANCELLED';
+            await updatePendingOrderCashfreeSession({
+              cashfreeOrderId: pay.cashfreeOrderId,
+              paymentStatus: nextStatus,
+              paymentMessage:
+                sortedAttempts[0]?.payment_message ||
+                (nextStatus === 'CANCELLED'
+                  ? 'Previous checkout was cancelled.'
+                  : 'Previous payment attempt failed.'),
+            });
+            bundle = await findOrderBundleByIdempotencyKey(cleanIdempotencyKey);
+          } else {
+            const sessionToReuse = pay.paymentSessionId || cfOrder.payment_session_id;
+            if (sessionToReuse) {
+              if (!pay.paymentSessionId && cfOrder.payment_session_id) {
+                await updatePendingOrderCashfreeSession({
+                  cashfreeOrderId: pay.cashfreeOrderId,
+                  cfOrderId: cfOrder.cf_order_id ? String(cfOrder.cf_order_id) : null,
+                  paymentSessionId: cfOrder.payment_session_id,
+                  paymentStatus: 'PENDING',
+                });
+              }
+              return {
+                statusCode: 200,
+                body: {
+                  ok: true,
+                  reused: true,
+                  recovered: !pay.paymentSessionId,
+                  orderId: pay.cashfreeOrderId,
+                  registrationId: bundle.order.registrationId,
+                  paymentSessionId: sessionToReuse,
+                  amount: bundle.order.totalAmount,
+                  currency: 'INR',
+                  mode: cfg.mode,
+                  ...(cfOrder.order_expiry_time ? { expiresAt: cfOrder.order_expiry_time } : {}),
+                },
+              };
+            }
+          }
+        }
+      }
+
+      // Incomplete order recovery: DB record exists without Cashfree order
+      if (cfNotFound) {
+        if (!pay.paymentSessionId) {
+          ensureSelectedEventsAvailable(resolvedEvents);
+          const dup = await checkDuplicateRegistration({
+            email: input.email,
+            mobile: input.mobile,
+            eventIds: resolvedEvents.map(({ event }) => event.id),
+          });
+          if (dup.duplicate) {
+            const matched = resolvedEvents.find(({ event }) => event.id === dup.eventId);
+            const err = new Error(
+              dup.field === 'email'
+                ? `This email address is already registered for ${matched?.event?.title || dup.eventId}.`
+                : `This mobile number is already registered for ${matched?.event?.title || dup.eventId}.`
+            );
+            err.code = dup.field === 'email' ? 'DUPLICATE_EMAIL' : 'DUPLICATE_MOBILE';
+            err.eventId = dup.eventId;
+            throw err;
+          }
+
+          const cfSession = await createCashfreeSessionForOrder({
+            cashfreeOrderId: pay.cashfreeOrderId,
+            registrationId: bundle.order.registrationId,
+            input,
+            orderEvents,
+            totalAmount,
+            req,
+          });
+          return {
+            statusCode: 201,
+            body: {
+              ok: true,
+              reused: false,
+              recovered: true,
+              orderId: pay.cashfreeOrderId,
+              registrationId: bundle.order.registrationId,
+              paymentSessionId: cfSession.paymentSessionId,
+              amount: totalAmount,
+              currency: 'INR',
+              mode: cfg.mode,
+              expiresAt: cfSession.expiresAt,
+            },
+          };
+        }
+
+        await updatePendingOrderCashfreeSession({
+          cashfreeOrderId: pay.cashfreeOrderId,
+          paymentStatus: 'EXPIRED',
+          paymentMessage: 'Previous Cashfree order was not found on gateway.',
+        });
+        bundle = await findOrderBundleByIdempotencyKey(cleanIdempotencyKey);
+      }
+    } else if (pay?.paymentSessionId) {
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          reused: true,
+          orderId: pay.cashfreeOrderId,
+          registrationId: bundle.order.registrationId,
+          paymentSessionId: pay.paymentSessionId,
+          amount: bundle.order.totalAmount,
+          currency: 'INR',
+          mode: cfg.mode,
+        },
+      };
+    }
+  }
+
+  // 3. Safe retry for FAILED / CANCELLED / EXPIRED orders (reuses registration_orders row, adds new payment attempt)
+  if (['FAILED', 'CANCELLED', 'EXPIRED'].includes(bundle.order.paymentStatus)) {
+    if (
+      cfg.configured &&
+      bundle.payment?.cashfreeOrderId &&
+      bundle.payment.cashfreeOrderId !== verifiedCashfreeOrderId
+    ) {
+      try {
+        const cfOrder = await fetchCashfreeOrder(bundle.payment.cashfreeOrderId);
+        if (String(cfOrder.order_status || '').toUpperCase() === 'PAID') {
+          const reconciled = await reconcileOrderWithCashfree(bundle.payment.cashfreeOrderId);
+          if (reconciled.verified) {
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                reused: true,
+                alreadyPaid: true,
+                verified: true,
+                paymentStatus: 'PAID',
+                registrationStatus: 'CONFIRMED',
+                orderId: bundle.payment.cashfreeOrderId,
+                registrationId: reconciled.order.registrationId,
+                amount: reconciled.order.totalAmount,
+                currency: 'INR',
+                mode: cfg.mode,
+                message: 'Payment for this registration has already been completed and verified.',
+                passes: reconciled.passes,
+                receipt: reconciled.receipt,
+              },
+            };
+          }
+        }
+      } catch (cfErr) {
+        if (cfErr.status !== 404 && cfErr.code !== 'CASHFREE_NOT_CONFIGURED') {
+          throw cfErr;
+        }
+      }
+    }
+
+    ensureSelectedEventsAvailable(resolvedEvents);
+    const dup = await checkDuplicateRegistration({
+      email: input.email,
+      mobile: input.mobile,
+      eventIds: resolvedEvents.map(({ event }) => event.id),
+    });
+    if (dup.duplicate) {
+      const matched = resolvedEvents.find(({ event }) => event.id === dup.eventId);
+      const err = new Error(
+        dup.field === 'email'
+          ? `This email address is already registered for ${matched?.event?.title || dup.eventId}.`
+          : `This mobile number is already registered for ${matched?.event?.title || dup.eventId}.`
+      );
+      err.code = dup.field === 'email' ? 'DUPLICATE_EMAIL' : 'DUPLICATE_MOBILE';
+      err.eventId = dup.eventId;
+      throw err;
+    }
+
+    const retryCashfreeOrderId = generateCashfreeOrderId();
+    const { claimed } = await claimOrderRetryAttempt({
+      registrationId: bundle.order.registrationId,
+      cashfreeOrderId: retryCashfreeOrderId,
+      amount: totalAmount,
+    });
+
+    if (!claimed) {
+      if (depth >= 2) {
+        const err = new Error('Concurrent payment attempt is still in progress. Please try again in a moment.');
+        err.code = 'PAYMENT_IN_PROGRESS';
+        err.status = 409;
+        throw err;
+      }
+      const latestBundle = await waitForConcurrentOrderReady(cleanIdempotencyKey);
+      if (latestBundle) {
+        return resolveExistingOrderSession(
+          latestBundle,
+          { input, resolvedEvents, orderEvents, totalAmount, cleanIdempotencyKey, req, eventsMap },
+          depth + 1
+        );
+      }
+    }
+
+    const cfSession = await createCashfreeSessionForOrder({
+      cashfreeOrderId: retryCashfreeOrderId,
+      registrationId: bundle.order.registrationId,
+      input,
+      orderEvents,
+      totalAmount,
+      req,
+    });
+
+    return {
+      statusCode: 201,
+      body: {
+        ok: true,
+        reused: false,
+        retried: true,
+        orderId: retryCashfreeOrderId,
+        registrationId: bundle.order.registrationId,
+        paymentSessionId: cfSession.paymentSessionId,
+        amount: totalAmount,
+        currency: 'INR',
+        mode: cfg.mode,
+        expiresAt: cfSession.expiresAt,
+      },
+    };
+  }
+
+  // Fallback: if Cashfree is not configured and order is still PENDING without session
+  const cfSession = await createCashfreeSessionForOrder({
+    cashfreeOrderId: bundle.payment?.cashfreeOrderId || generateCashfreeOrderId(),
+    registrationId: bundle.order.registrationId,
+    input,
+    orderEvents,
+    totalAmount,
+    req,
+  });
+  return {
+    statusCode: 201,
+    body: {
+      ok: true,
+      reused: false,
+      recovered: true,
+      orderId: bundle.payment?.cashfreeOrderId,
+      registrationId: bundle.order.registrationId,
+      paymentSessionId: cfSession.paymentSessionId,
+      amount: totalAmount,
+      currency: 'INR',
+      mode: cfg.mode,
+      expiresAt: cfSession.expiresAt,
+    },
+  };
+}
+
 app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
   const eventsMap = await getLiveEventsMap();
   const orderSchema = buildCheckoutOrderSchema(eventsMap);
@@ -740,18 +1305,6 @@ app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
     entry,
     event: eventsMap.get(entry.eventId),
   }));
-
-  // Capacity check on every selected event using live DB slot counts
-  for (const { event } of resolvedEvents) {
-    if (Number(event.slotsRemaining) <= 0) {
-      return res.status(409).json({
-        ok: false,
-        code: 'EVENT_FULL',
-        eventId: event.id,
-        message: `${event.title} has reached its maximum registration capacity.`,
-      });
-    }
-  }
 
   // Independent server-side INR sum calculation (never trust frontend amounts!)
   const totalAmount = Number(
@@ -780,44 +1333,45 @@ app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
       )
       .digest('hex');
 
+  const orderEvents = resolvedEvents.map(({ entry, event }) => {
+    const teamMembersClean = event.isTeam
+      ? (entry.teamMembers || []).filter((m) => m.name.length >= 2)
+      : [];
+    return {
+      passCode: generatePassCode('SRV27'),
+      eventId: event.id,
+      eventName: event.title,
+      eventPrice: Number(event.feeAmount),
+      teamDetails: {
+        teamName: event.isTeam ? entry.teamName || '' : '',
+        teamMembers: teamMembersClean,
+      },
+    };
+  });
+
   try {
-    // Reuse active pending order on duplicate click / retry within 12 minutes
-    const existingPending = await findActivePendingOrderByIdempotencyKey(cleanIdempotencyKey);
-    if (existingPending && Number(existingPending.order.totalAmount) === totalAmount) {
-      const cfg = getCashfreeConfig();
-      return res.status(200).json({
-        ok: true,
-        reused: true,
-        orderId: existingPending.payment.cashfreeOrderId,
-        registrationId: existingPending.order.registrationId,
-        paymentSessionId: existingPending.payment.paymentSessionId,
-        amount: existingPending.order.totalAmount,
-        currency: 'INR',
-        mode: cfg.mode,
+    // 1. Check for an existing order by idempotency key BEFORE inserting
+    const existingBundle = await findOrderBundleByIdempotencyKey(cleanIdempotencyKey);
+    if (existingBundle) {
+      const outcome = await resolveExistingOrderSession(existingBundle, {
+        input,
+        resolvedEvents,
+        orderEvents,
+        totalAmount,
+        cleanIdempotencyKey,
+        req,
+        eventsMap,
       });
+      return res.status(outcome.statusCode).json(outcome.body);
     }
 
+    // 2. Capacity check on every selected event using live DB slot counts
+    ensureSelectedEventsAvailable(resolvedEvents);
+
     const registrationId = generatePassCode('SARVAM27-REG');
-    const uniqueSuffix = crypto.randomBytes(6).toString('hex').toUpperCase();
-    const cashfreeOrderId = `SARVAM27-ORDER-${uniqueSuffix}`;
+    const cashfreeOrderId = generateCashfreeOrderId();
 
-    const orderEvents = resolvedEvents.map(({ entry, event }) => {
-      const teamMembersClean = event.isTeam
-        ? (entry.teamMembers || []).filter((m) => m.name.length >= 2)
-        : [];
-      return {
-        passCode: generatePassCode('SRV27'),
-        eventId: event.id,
-        eventName: event.title,
-        eventPrice: Number(event.feeAmount),
-        teamDetails: {
-          teamName: event.isTeam ? entry.teamName || '' : '',
-          teamMembers: teamMembersClean,
-        },
-      };
-    });
-
-    await createPendingOrderBundle({
+    const createResult = await createPendingOrderBundle({
       order: {
         registrationId,
         participantName: input.studentName,
@@ -836,54 +1390,35 @@ app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
       },
     });
 
-    const frontendUrl = resolveCheckoutFrontendUrl(req);
-    const backendUrl = resolveCheckoutBackendUrl(req);
-
-    const customerDigits = input.mobile.replace(/\D/g, '').slice(-10);
-    const expiryIso = new Date(Date.now() + 20 * 60 * 1000).toISOString();
-
-    let cfResp;
-    try {
-      cfResp = await createCashfreeOrder({
-        orderId: cashfreeOrderId,
-        orderAmount: totalAmount,
-        orderCurrency: 'INR',
-        customerDetails: {
-          customerId: `CUST_${crypto
-            .createHash('sha1')
-            .update(`${input.email}:${customerDigits}`)
-            .digest('hex')
-            .slice(0, 16)
-            .toUpperCase()}`,
-          customerName: input.studentName,
-          customerEmail: input.email,
-          customerPhone: customerDigits,
-        },
-        returnUrl: `${frontendUrl}/registration?order_id={order_id}`,
-        notifyUrl: `${backendUrl}/api/payments/webhook`,
-        orderNote: `SARVAM 2027 (${orderEvents.length} event${
-          orderEvents.length > 1 ? 's' : ''
-        }) · ${registrationId}`,
-        orderExpiryTime: expiryIso,
-        orderTags: {
-          registration_id: registrationId,
-          events_count: String(orderEvents.length),
-        },
+    // 3. Concurrency-safe 23505 / ON CONFLICT recovery: retrieve existing order and resolve it
+    if (createResult?.conflict) {
+      const concurrentBundle = await waitForConcurrentOrderReady(cleanIdempotencyKey);
+      if (!concurrentBundle) {
+        return res.status(409).json({
+          ok: false,
+          code: 'PAYMENT_IN_PROGRESS',
+          message: 'A payment order for this request is already being initialized. Please try again in a moment.',
+        });
+      }
+      const outcome = await resolveExistingOrderSession(concurrentBundle, {
+        input,
+        resolvedEvents,
+        orderEvents,
+        totalAmount,
+        cleanIdempotencyKey,
+        req,
+        eventsMap,
       });
-    } catch (cfErr) {
-      await updatePendingOrderCashfreeSession({
-        cashfreeOrderId,
-        paymentStatus: 'FAILED',
-        paymentMessage: cfErr.message || 'Cashfree order creation rejected.',
-      });
-      throw cfErr;
+      return res.status(outcome.statusCode).json(outcome.body);
     }
 
-    await updatePendingOrderCashfreeSession({
+    const cfSession = await createCashfreeSessionForOrder({
       cashfreeOrderId,
-      cfOrderId: cfResp.cf_order_id ? String(cfResp.cf_order_id) : null,
-      paymentSessionId: cfResp.payment_session_id,
-      paymentStatus: 'PENDING',
+      registrationId,
+      input,
+      orderEvents,
+      totalAmount,
+      req,
     });
 
     const cfg = getCashfreeConfig();
@@ -892,13 +1427,57 @@ app.post('/api/payments/create-order', writeLimiter, async (req, res) => {
       reused: false,
       orderId: cashfreeOrderId,
       registrationId,
-      paymentSessionId: cfResp.payment_session_id,
+      paymentSessionId: cfSession.paymentSessionId,
       amount: totalAmount,
       currency: 'INR',
       mode: cfg.mode,
-      expiresAt: cfResp.order_expiry_time || expiryIso,
+      expiresAt: cfSession.expiresAt,
     });
   } catch (err) {
+    // Defense-in-depth: handle any unexpected 23505 unique constraint error gracefully
+    if (isUniqueConstraintError(err)) {
+      try {
+        const fallbackBundle = await waitForConcurrentOrderReady(cleanIdempotencyKey);
+        if (fallbackBundle) {
+          const outcome = await resolveExistingOrderSession(fallbackBundle, {
+            input,
+            resolvedEvents,
+            orderEvents,
+            totalAmount,
+            cleanIdempotencyKey,
+            req,
+            eventsMap,
+          });
+          return res.status(outcome.statusCode).json(outcome.body);
+        }
+      } catch (recoveryErr) {
+        if (recoveryErr.status) {
+          return res.status(recoveryErr.status).json({
+            ok: false,
+            code: recoveryErr.code || 'IDEMPOTENCY_CONFLICT',
+            message: recoveryErr.message,
+          });
+        }
+        console.error('[payment-create-order-recovery-error]', recoveryErr);
+      }
+      return res.status(409).json({
+        ok: false,
+        code: 'PAYMENT_IN_PROGRESS',
+        message: 'A payment attempt with this key already exists. Please wait a moment and retry.',
+      });
+    }
+    if (
+      err.code === 'EVENT_FULL' ||
+      err.code === 'IDEMPOTENCY_CONFLICT' ||
+      err.code === 'PAYMENT_IN_PROGRESS'
+    ) {
+      return res.status(err.status || 409).json({
+        ok: false,
+        code: err.code,
+        ...(err.eventId ? { eventId: err.eventId } : {}),
+        message: err.message,
+      });
+    }
     if (
       err.code === 'DUPLICATE_EMAIL' ||
       err.code === 'DUPLICATE_MOBILE' ||
@@ -1012,7 +1591,11 @@ app.get('/api/payments/status/:orderId', checkLimiter, async (req, res) => {
     }
 
     const cfg = getCashfreeConfig();
-    if (bundle.order.paymentStatus === 'PENDING' && cfg.configured) {
+    if (
+      bundle.order.paymentStatus === 'PENDING' &&
+      bundle.payment?.paymentStatus === 'PENDING' &&
+      cfg.configured
+    ) {
       const reconciled = await reconcileOrderWithCashfree(orderId);
       return res.json({
         ok: true,
@@ -1035,7 +1618,9 @@ app.get('/api/payments/status/:orderId', checkLimiter, async (req, res) => {
 
     const eventsMap = await getLiveEventsMap();
     const isPaid =
-      bundle.order.paymentStatus === 'PAID' && bundle.order.registrationStatus === 'CONFIRMED';
+      bundle.order.paymentStatus === 'PAID' &&
+      bundle.order.registrationStatus === 'CONFIRMED' &&
+      bundle.payment?.paymentStatus === 'PAID';
 
     return res.json({
       ok: true,

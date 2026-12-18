@@ -169,6 +169,8 @@ export default function RegistrationPage() {
 
   const pollTimerRef = useRef(null);
   const pollCountRef = useRef(0);
+  const paymentInFlightRef = useRef(false);
+  const initialMountCheckRef = useRef(false);
 
   const selectedEvents = useMemo(
     () => form.eventIds.map((id) => eventsById.get(id)).filter(Boolean),
@@ -241,7 +243,7 @@ export default function RegistrationPage() {
 
   // Server-backed verification handler for Cashfree return & pending polling
   const verifyOrderWithBackend = useCallback(
-    async (orderIdToCheck, { usePostVerify = false } = {}) => {
+    async (orderIdToCheck, { usePostVerify = false, silentNotFound = false } = {}) => {
       if (!orderIdToCheck) return;
       setVerifyingPayment(true);
       setSubmitError('');
@@ -293,6 +295,11 @@ export default function RegistrationPage() {
         setStep(4);
         return nextStatus;
       } catch (err) {
+        if (silentNotFound && (err.status === 404 || err.code === 'ORDER_NOT_FOUND')) {
+          setActiveOrderId('');
+          setPaymentState({ status: 'IDLE', orderId: '', message: '' });
+          return 'NOT_FOUND';
+        }
         setPaymentState({
           status: 'FAILED',
           orderId: orderIdToCheck,
@@ -314,6 +321,15 @@ export default function RegistrationPage() {
     setActiveOrderId(urlOrderId);
     verifyOrderWithBackend(urlOrderId, { usePostVerify: true });
   }, [urlOrderId, verifyOrderWithBackend]);
+
+  // Recover order state on page refresh when returning to Step 4 without ?order_id
+  useEffect(() => {
+    if (initialMountCheckRef.current) return;
+    initialMountCheckRef.current = true;
+    if (!urlOrderId && step === 4 && activeOrderId && paymentState.status === 'IDLE') {
+      verifyOrderWithBackend(activeOrderId, { usePostVerify: false, silentNotFound: true });
+    }
+  }, [urlOrderId, step, activeOrderId, paymentState.status, verifyOrderWithBackend]);
 
   // Periodic background poll when order paymentStatus === 'PENDING'
   useEffect(() => {
@@ -401,16 +417,20 @@ export default function RegistrationPage() {
   }, [confirmedPasses]);
 
   const invalidatePendingOrderDraft = () => {
-    setIdempotencyKey(makeIdempotencyKey());
-    setActiveOrderId('');
-    setPaymentState({ status: 'IDLE', orderId: '', message: '' });
+    if (activeOrderId || paymentState.status !== 'IDLE') {
+      setIdempotencyKey(makeIdempotencyKey());
+      setActiveOrderId('');
+      setPaymentState({ status: 'IDLE', orderId: '', message: '' });
+    }
   };
 
   const updateField = (key, value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
     setErrors((prev) => ({ ...prev, [key]: '' }));
     setSubmitError('');
-    if (['studentName', 'email', 'mobile', 'collegeName', 'department'].includes(key)) {
+    if (
+      ['studentName', 'email', 'mobile', 'collegeName', 'department', 'yearOfStudy'].includes(key)
+    ) {
       invalidatePendingOrderDraft();
     }
   };
@@ -463,6 +483,7 @@ export default function RegistrationPage() {
         },
       },
     }));
+    invalidatePendingOrderDraft();
     setTeamErrors((prev) => ({
       ...prev,
       [eventId]: { ...(prev[eventId] || {}), teamName: '' },
@@ -483,6 +504,7 @@ export default function RegistrationPage() {
         },
       },
     }));
+    invalidatePendingOrderDraft();
   };
 
   const updateTeamMemberForEvent = (eventId, idx, key, val) => {
@@ -501,6 +523,7 @@ export default function RegistrationPage() {
         },
       };
     });
+    invalidatePendingOrderDraft();
     setTeamErrors((prev) => ({
       ...prev,
       [eventId]: { ...(prev[eventId] || {}), teamMembers: '' },
@@ -521,6 +544,7 @@ export default function RegistrationPage() {
         },
       },
     }));
+    invalidatePendingOrderDraft();
   };
 
   const validateStep1 = (applyState = true) => {
@@ -626,31 +650,37 @@ export default function RegistrationPage() {
     else if (step === 3 && validateStep3()) setStep(4);
   };
 
-  const handlePayWithCashfree = async ({ forceFreshRetry = false } = {}) => {
-    if (creatingOrder || verifyingPayment) return;
+  const handlePayWithCashfree = async () => {
+    // Synchronous ref lock prevents double-clicks or simultaneous requests in the same render frame
+    if (paymentInFlightRef.current || creatingOrder || verifyingPayment) return;
     if (!validateStep1() || !validateStep2() || !validateStep3()) {
       return;
     }
 
+    paymentInFlightRef.current = true;
     setCreatingOrder(true);
     setSubmitError('');
 
     try {
-      // Prevent duplicate charges by checking existing pending order before creating a new one
-      if (!forceFreshRetry && activeOrderId && paymentState.status === 'PENDING') {
-        const latestStatus = await verifyOrderWithBackend(activeOrderId, { usePostVerify: true });
+      // Check existing pending/idle order first to avoid redundant checkout creation
+      if (activeOrderId && (paymentState.status === 'PENDING' || paymentState.status === 'IDLE')) {
+        const latestStatus = await verifyOrderWithBackend(activeOrderId, {
+          usePostVerify: true,
+          silentNotFound: true,
+        });
         if (latestStatus === 'PAID') {
           return;
         }
       }
 
-      const activeKey = forceFreshRetry ? makeIdempotencyKey() : idempotencyKey;
-      if (forceFreshRetry) {
+      // Maintain the same idempotencyKey for retries of the same payment attempt
+      const activeKey = idempotencyKey || makeIdempotencyKey();
+      if (!idempotencyKey) {
         setIdempotencyKey(activeKey);
-        setActiveOrderId('');
-        if (urlOrderId) {
-          setSearchParams({}, { replace: true });
-        }
+      }
+
+      if (urlOrderId) {
+        setSearchParams({}, { replace: true });
       }
 
       const payload = {
@@ -675,6 +705,44 @@ export default function RegistrationPage() {
       };
 
       const orderRes = await createPaymentOrder(payload);
+
+      // If backend confirmed this registration was already paid, go directly to Step 5
+      if (
+        orderRes?.alreadyPaid &&
+        orderRes?.verified &&
+        orderRes?.paymentStatus === 'PAID' &&
+        Array.isArray(orderRes?.passes) &&
+        orderRes.passes.length > 0
+      ) {
+        setConfirmedOrder({
+          orderId: orderRes.orderId,
+          registrationId: orderRes.registrationId,
+          amount: orderRes.amount,
+          paymentStatus: orderRes.paymentStatus,
+          registrationStatus: orderRes.registrationStatus,
+        });
+        setConfirmedReceipt(orderRes.receipt || null);
+        setConfirmedPasses(orderRes.passes);
+        setActiveOrderId(orderRes.orderId || '');
+        setPaymentState({
+          status: 'PAID',
+          orderId: orderRes.orderId || '',
+          message: orderRes.message || 'Payment verified and registration confirmed.',
+        });
+        setStep(5);
+        if (typeof window !== 'undefined') {
+          sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+        }
+        refreshCatalog();
+        return;
+      }
+
+      if (!orderRes?.paymentSessionId || typeof orderRes.paymentSessionId !== 'string') {
+        throw new Error(
+          orderRes?.message || 'Cashfree did not return a valid payment session ID. Please retry.'
+        );
+      }
+
       setActiveOrderId(orderRes.orderId);
       setPaymentState({
         status: 'PENDING',
@@ -715,8 +783,18 @@ export default function RegistrationPage() {
       if (err.code === 'DUPLICATE_REGISTRATION') {
         setDuplicateAlert(err.message);
       }
-      setSubmitError(err.message || 'Could not start Cashfree payment session.');
+      if (err.code === 'IDEMPOTENCY_CONFLICT') {
+        setIdempotencyKey(makeIdempotencyKey());
+        setActiveOrderId('');
+        setPaymentState({ status: 'IDLE', orderId: '', message: '' });
+      }
+      const friendlyMessage =
+        err instanceof TypeError && /fetch/i.test(err.message)
+          ? 'Network connection interrupted while starting Cashfree checkout. Your details are saved—please retry.'
+          : err.message || 'Could not start Cashfree payment session.';
+      setSubmitError(friendlyMessage);
     } finally {
+      paymentInFlightRef.current = false;
       setCreatingOrder(false);
     }
   };
@@ -783,9 +861,7 @@ export default function RegistrationPage() {
     else if (step === 2) handleNext();
     else if (step === 3) handleNext();
     else if (step === 4) {
-      handlePayWithCashfree({
-        forceFreshRetry: ['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status),
-      });
+      handlePayWithCashfree();
     }
   };
 
@@ -835,7 +911,8 @@ export default function RegistrationPage() {
               const Icon = s.icon;
               const active = step === s.id;
               const completed = step > s.id;
-              const clickable = s.id < step && step < 5;
+              const clickable =
+                s.id < step && step < 5 && !creatingOrder && !verifyingPayment;
               return (
                 <button
                   key={s.id}
@@ -1573,8 +1650,9 @@ export default function RegistrationPage() {
                       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                         <button
                           type="button"
+                          disabled={creatingOrder || verifyingPayment}
                           onClick={() => setStep(3)}
-                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F]"
+                          className="inline-flex min-h-[48px] items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold text-[#FFF4E4] hover:border-[#D7FF3F] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <ArrowLeft className="h-4 w-4" />
                           <span>Back to Summary</span>
@@ -1583,19 +1661,18 @@ export default function RegistrationPage() {
                         <MagneticButton
                           type="button"
                           disabled={!isReadyToPay || creatingOrder || verifyingPayment}
-                          onClick={() =>
-                            handlePayWithCashfree({
-                              forceFreshRetry: ['FAILED', 'CANCELLED', 'EXPIRED'].includes(
-                                paymentState.status
-                              ),
-                            })
-                          }
+                          onClick={() => handlePayWithCashfree()}
                           className="inline-flex min-h-[50px] items-center gap-2.5 rounded-xl bg-[#D7FF3F] px-8 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase shadow-[0_8px_30px_rgba(215,255,63,0.28)] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           {creatingOrder ? (
                             <>
                               <Loader2 className="h-4 w-4 animate-spin" />
                               <span>Creating Cashfree Order...</span>
+                            </>
+                          ) : verifyingPayment ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              <span>Verifying Payment...</span>
                             </>
                           ) : (
                             <>
@@ -1845,8 +1922,9 @@ export default function RegistrationPage() {
                             <button
                               type="button"
                               aria-label={`Remove ${ev.title}`}
+                              disabled={creatingOrder || verifyingPayment}
                               onClick={() => toggleSelectEvent(ev.id)}
-                              className="rounded p-1 text-[#B6AEBD] hover:bg-[#FF287B]/20 hover:text-[#FF287B]"
+                              className="rounded p-1 text-[#B6AEBD] hover:bg-[#FF287B]/20 hover:text-[#FF287B] disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               <X className="h-3.5 w-3.5" />
                             </button>
@@ -1881,7 +1959,11 @@ export default function RegistrationPage() {
                     }
                     className="mt-5 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-3 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase transition hover:bg-[#FFF4E4] disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <Lock className="h-4 w-4" />
+                    {step === 4 && (creatingOrder || verifyingPayment) ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Lock className="h-4 w-4" />
+                    )}
                     <span>
                       {step === 1
                         ? 'Next: Select Events'
@@ -1891,6 +1973,10 @@ export default function RegistrationPage() {
                         ? `Proceed · ₹${totalPayableAmount}`
                         : creatingOrder
                         ? 'Starting Cashfree...'
+                        : verifyingPayment
+                        ? 'Verifying Payment...'
+                        : ['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status)
+                        ? `Retry · Pay ₹${totalPayableAmount}`
                         : `Pay ₹${totalPayableAmount} Securely`}
                     </span>
                   </button>
@@ -1924,11 +2010,23 @@ export default function RegistrationPage() {
                     ? !isReadyToPay || creatingOrder || verifyingPayment
                     : selectedEvents.length === 0 && step >= 2
                 }
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:opacity-50"
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#D7FF3F] px-5 py-2.5 font-display text-xs font-extrabold tracking-wider text-[#09090F] uppercase disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <Lock className="h-3.5 w-3.5" />
+                {step === 4 && (creatingOrder || verifyingPayment) ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}
                 <span>
-                  {step === 4 ? `Pay ₹${totalPayableAmount} Securely` : 'Continue'}
+                  {step === 4
+                    ? creatingOrder
+                      ? 'Starting...'
+                      : verifyingPayment
+                      ? 'Verifying...'
+                      : ['FAILED', 'CANCELLED', 'EXPIRED'].includes(paymentState.status)
+                      ? `Retry · ₹${totalPayableAmount}`
+                      : `Pay ₹${totalPayableAmount} Securely`
+                    : 'Continue'}
                 </span>
               </button>
             </div>
